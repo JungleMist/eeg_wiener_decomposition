@@ -1,7 +1,7 @@
 {
   "current": {
-    "scripts/run_tuep_shared_10fold_cv.py": "080feb9994fe031524fe957b73b79c73b5dc97e3f36dba50862596048802ae84",
-    "scripts/tuep_shared_cv_data.py": "ac67fda94bba3a05cc3afd481ecbc9ff4638aeb5ab882165908f742f143955ca",
+    "scripts/run_tuep_shared_10fold_cv.py": "a8c150c8e32b51f99604dd4c3ecabc6fd86b5cb67e53ad9c97a279957758cfb2",
+    "scripts/tuep_shared_cv_data.py": "6574159fd82dc3e8247ecb0c8bcfd75190db408338ddd3f89713847c388a3ea7",
     "scripts/23_train_tuep_component_eegnet.py": "6af62e86b9d73eb904d71cf3d605c6e98d97aeb5b9196cd62668ccd4765e9eff"
   },
   "previous": [
@@ -23,7 +23,19 @@
       "sources": {
         "scripts/run_tuep_shared_10fold_cv.py": "aa22888b9d71c19248031a5351a8446602e64d362f42686554b6d5b18282309e",
         "scripts/tuep_shared_cv_data.py": "b59f005fe6b1ed8e9e65d1565eee6fd7526cb631da108aa039c3008c2584b5c5",
-        "scripts/23_train_tuep_component_eegnet.py": "caa3cf18396f820182edec1d7f833cac83472d8ff91b0d8f08993444f340eb4e"
+        "scripts/23_train_tuep_component_eegnet.py": "caa3cf18396f820182edec1d7f833cac83472d8ff91b0d8f08993444f340eb4e",
+        "eeg_bg/features/connectivity.py": "7d4f3f186f0b2cfb5965abe1137459be6ae756f920c32bef44ea02e992b41f0a"
+      }
+    },
+    {
+      "datasets": [
+        "tuep",
+        "tuab"
+      ],
+      "sources": {
+        "scripts/run_tuep_shared_10fold_cv.py": "080feb9994fe031524fe957b73b79c73b5dc97e3f36dba50862596048802ae84",
+        "scripts/tuep_shared_cv_data.py": "ac67fda94bba3a05cc3afd481ecbc9ff4638aeb5ab882165908f742f143955ca",
+        "eeg_bg/features/connectivity.py": "7d4f3f186f0b2cfb5965abe1137459be6ae756f920c32bef44ea02e992b41f0a"
       }
     }
   ]

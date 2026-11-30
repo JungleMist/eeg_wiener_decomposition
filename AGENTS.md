@@ -1,7 +1,7 @@
 # AGENTS.md
 
 This file provides guidance to ZCode / Claude Code agents working with this repository.
-Last updated: 2026-09-09.
+Last updated: 2026-11-29.
 
 ## Project identity and research scope
 
@@ -214,6 +214,37 @@ root README's automatic ECMAD section and `docs/auto_ecmad.md` for commands.
   establish physiological denoising quality or joint reference optimality.
 - `tests/test_auto_ecmad/` covers contracts, leakage boundaries, decomposition,
   loss, fresh fitting, recovery/inference, interchangeable backends and analysis.
+
+### Shared patient-level 10-fold phase sweep (`results/{tuep,tuab}_shared_10fold_xgboost`)
+
+`scripts/run_tuep_shared_10fold_xgboost.sh` and `scripts/run_tuab_shared_10fold_xgboost.sh`
+wrap `scripts/run_tuep_shared_10fold_cv.py` (`--dataset`, `--models xgboost`). One
+runner serves TUEP (178 patients) and TUAB (patient-level, mixed-label patients
+excluded) with shared frozen windows: the `raw` stage writes
+`windows.csv`/`patient_folds.csv`, and every later stage re-derives exactly those
+windows via `prepare_epochs` assertions. Stages are `raw` plus `PHASES` from
+`scripts/tuep_shared_cv_data.py` — thresholds `0.01/0.05/0.1/0.5/1/pi` mapped to
+`configs/tuep_phase*.yaml` (`pi` = `phase_gate_threshold_rad` 3.141592653589793,
+i.e. the ungated frequency-mode endpoint, added 2026-11-29). Each non-raw stage
+runs XGBoost on `specific`, `coherent`, and `specific_coherent` (base211_conn80,
+per-fold TreeSHAP/interventional) and ends with cache cleanup; each fold keeps a
+`complete.json` size marker. `tuep_shared_cv_report.summarize` regenerates
+`summary/` (OOF patient metrics with bootstrap CIs, paired DeLong/bootstrap
+contrasts vs raw, fold AUROCs, SHAP blocks, `report.md`) over ALL stages on every
+invocation. `scripts/summarize_tuep_shared_shap.py` additionally aggregates
+per-fold held-out SHAP for TUEP into `shap_fold_summary/`.
+
+Resume rules: rerun with the same `--data-dir/--cache-dir/--device/--workers`
+(the recorded runs used local data roots `~/Data/{tuep/v3.1.0,tuab/v3.0.1}` and
+`--cache-dir <repo>/cache`, overriding the `/root/autodl-tmp` config defaults).
+The `run.json` manifest fingerprint pins inputs, versions, code, and all stage
+configs. Appending a NEW `PHASES` entry to a completed run is accepted by
+`stage_extension_approved` only when every recorded stage config is unchanged,
+all shared fields match, and the recorded fingerprint is reproduced by an
+approved source revision in `scripts/tuep_shared_cv_resume_compat.json`; the
+manifest then migrates to the new fingerprint. Code drift not covered by a
+compat revision makes old run dirs unresolvable by design — add a revision
+pinning the changed files instead of relaxing the guard.
 
 ### MDD_EC ten-fold CV analysis (`results/mdd_ec_cv`)
 

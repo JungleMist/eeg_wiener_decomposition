@@ -22,6 +22,7 @@ epochs_io = import_module("22_extract_tuep_component_epochs")
 PHASES = {
     "0.01": "tuep_phase001.yaml", "0.05": "tuep_phase005.yaml",
     "0.1": "tuep_phase01.yaml", "0.5": "tuep_phase05.yaml", "1": "tuep_phase1.yaml",
+    "pi": "tuep_phasepi.yaml",
 }
 COMPONENTS = ("specific", "coherent")
 COMBO = "specific_coherent"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run raw and five ECMAD phases with shared patient-level TUEP or TUAB 10-fold CV."""
+"""Run raw and the configured ECMAD phase sweep with shared TUEP or TUAB 10-fold CV."""
 from __future__ import annotations
 
 import argparse
@@ -371,6 +371,38 @@ def previous_sources(sources, dataset):
                 yield {**sources, **revision["sources"]}
 
 
+# Fields that must not move when a completed run gains additional stages.
+SHARED_RUN_FIELDS = ("cache", "device", "workers", "expected_patients", "profile",
+                     "folds", "seed", "versions", "inputs", "methods")
+
+
+def stage_extension_approved(existing, run_meta, approved_code):
+    """True when ``existing`` is an earlier snapshot of the ``run_meta`` stages.
+
+    Appending evaluation stages to a completed run leaves every recorded
+    decision valid: the frozen windows and patient folds are reused, and each
+    recorded stage keeps its exact resolved config. Accept the extension only
+    when all shared fields match, no recorded config changed, and the recorded
+    fingerprint is reproduced by the recorded configs under one of the approved
+    legacy code digests. On acceptance the manifest migrates to the new
+    fingerprint that covers the extended stage set.
+    """
+    recorded = existing.get("configs")
+    if not isinstance(recorded, dict) or "raw" not in recorded:
+        return False
+    if not set(recorded) <= set(run_meta["configs"]):
+        return False
+    if any(recorded[name] != run_meta["configs"][name] for name in recorded):
+        return False
+    if any(existing.get(key) != run_meta.get(key) for key in SHARED_RUN_FIELDS):
+        return False
+    prefix = {key: value for key, value in run_meta.items() if key != "configs"}
+    return any(
+        digest({**prefix, "configs": recorded, "code": code}) == existing["fingerprint"]
+        for code in approved_code
+    )
+
+
 def load_run(args, output, cache, device):
     configs = {
         name: load_config(ROOT / "configs" / config)
@@ -438,14 +470,16 @@ def load_run(args, output, cache, device):
     fingerprint = digest(run_meta)
     manifest = output / "run.json"
     if manifest.is_file() and read_json(manifest)["fingerprint"] != fingerprint:
-        existing = read_json(manifest)["fingerprint"]
+        existing = read_json(manifest)
         for previous in previous_sources(sources, args.dataset):
             legacy_meta = {**run_meta, "code": digest(previous)}
-            if existing == digest(legacy_meta):
-                run_meta, fingerprint = legacy_meta, existing
+            if existing["fingerprint"] == digest(legacy_meta):
+                run_meta, fingerprint = legacy_meta, existing["fingerprint"]
                 break
         else:
-            raise ValueError("Run inputs, code or settings changed. Use the original settings or a new output directory.")
+            approved = [digest(previous) for previous in previous_sources(sources, args.dataset)]
+            if not stage_extension_approved(existing, run_meta, approved):
+                raise ValueError("Run inputs, code or settings changed. Use the original settings or a new output directory.")
     continuous._atomic_json({**run_meta, "fingerprint": fingerprint}, manifest)
     audit = audit.assign(annotation_available=audit["edf_path"].map(
         lambda path: Path(path).with_suffix(".csv_bi").is_file()

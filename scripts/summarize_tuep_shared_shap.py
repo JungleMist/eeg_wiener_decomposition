@@ -18,7 +18,8 @@ from scipy import sparse
 
 METHOD = "xgboost"
 FOLD_COUNT = 10
-PHASES = ("raw", "0.01", "0.05", "0.1", "0.5", "1")
+PHASES = ("raw", "0.01", "0.05", "0.1", "0.5", "1", "pi")
+ECMAD_PHASE_COUNT = len(PHASES) - 1
 SCALES = ("raw", "specific", "coherent", "specific_coherent")
 BLOCK_ORDER = ("base211", "coherence", "plv")
 
@@ -247,7 +248,7 @@ def summarize(root, output, top_n):
 
 
 def cross_phase_consensus(global_table):
-    """Rank features consistently important across the five ECMAD phases."""
+    """Rank features consistently important across the ECMAD phases."""
     family = global_table["condition"].where(
         global_table["condition"] != "specific_coherent",
         "specific_coherent:" + global_table["component"])
@@ -372,7 +373,7 @@ def write_report(output, detail, global_table, top, block_table, consensus, mani
     lines += ["| Family | Feature | Phases in top-10 | Mean rank | Best phase |",
               "|---|---|---:|---:|---|"]
     for row in leaders.itertuples():
-        lines.append(f"| {row.family} | {row.feature} | {row.phases_in_top10}/5 | "
+        lines.append(f"| {row.family} | {row.feature} | {row.phases_in_top10}/{ECMAD_PHASE_COUNT} | "
                      f"{row.mean_rank:.1f} | {row.best_phase} |")
 
     lines += ["", "## Checks", "",
