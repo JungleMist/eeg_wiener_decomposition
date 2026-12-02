@@ -375,7 +375,8 @@ def sample_each_subject(rows, rng, limit):
     ])
 
 
-def eegnet_shap(model, train_x, train_rows, test_x, test_rows, path, keys, cfg):
+def eegnet_shap(model, train_x, train_rows, test_x, test_rows, path, keys, cfg,
+                full_maps=True):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -410,7 +411,15 @@ def eegnet_shap(model, train_x, train_rows, test_x, test_rows, path, keys, cfg):
     names = channels if len(keys) == 1 else [
         f"{component}:{name}" for component in COMPONENTS[:2] for name in channels
     ]
-    write_npz(path / "shap_test.npz", {"values": values, "names": names})
+    if full_maps:
+        write_npz(path / "shap_test.npz", {"values": values, "names": names})
+    else:
+        # Persist only the epoch-by-channel magnitude table the summarise stage
+        # reduces further; nothing downstream reads the full timepoint map.
+        write_npz(path / "shap_magnitudes.npz", {
+            "names": np.asarray(names),
+            "magnitudes": np.abs(values).mean(axis=-1),
+        })
     explained_rows = test_rows.iloc[explained]
     explained_rows.to_csv(path / "shap_test_epochs.csv", index=False)
     train_rows.iloc[bg].to_csv(path / "shap_background_epochs.csv", index=False)
@@ -430,7 +439,7 @@ def eegnet_shap(model, train_x, train_rows, test_x, test_rows, path, keys, cfg):
 
 
 def fit_eegnet(output, path, records, keys, cfg, device, workers, *, compute_shap=True,
-               positive_class="1=depressing (BDI ≥ 20)"):
+               positive_class="1=depressing (BDI ≥ 20)", full_maps=True):
     import torch
     from torch import nn
     from torch.utils.data import DataLoader
@@ -540,7 +549,8 @@ def fit_eegnet(output, path, records, keys, cfg, device, workers, *, compute_sha
     metrics["selection"] = {"epoch": best_epoch}
     metrics["device"] = str(device)
     if compute_shap:
-        eegnet_shap(model, train_x, train_rows, test_x, test_rows, path, keys, cfg)
+        eegnet_shap(model, train_x, train_rows, test_x, test_rows, path, keys, cfg,
+                    full_maps=full_maps)
     return metrics
 
 
