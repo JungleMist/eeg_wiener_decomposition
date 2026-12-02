@@ -1,0 +1,56 @@
+# Unsupervised clustering of TDbrain ECMAD components.
+# One Raw condition plus 5 phase gates x {specific, coherent, combo}.
+paths:
+  data_root: ~/Data/TDbrain_EC
+  results_dir: results/tdbrain_clustering
+
+tdbrain:
+  cohorts:
+    Control_EC:
+      raw_subdir: raw
+      phase_prefix: "g"
+      label: Control
+    MDD_EC:
+      raw_subdir: Raw
+      phase_prefix: "g"
+      label: MDD
+    Non-MDD_EC:
+      raw_subdir: raw
+      phase_prefix: "sweep_g"
+      label: Non-MDD
+
+  participants_xlsx: ~/Data/TDbrain_EC/TDBRAIN_participants_V3.1.xlsx
+  nonmdd_manifest: ~/Data/TDbrain_EC/non-MDD_manifest.csv
+
+  phases: ["0.02", "0.05", "0.1", "1", "3.1"]
+
+  channels: [Fp1, Fp2, F7, F3, Fz, F4, F8,
+             FC3, T7, C3, Cz, CP3, FC4, T8, C4, CPz, CP4,
+             P3, P4, Pz, O1, O2]
+
+  sfreq: 250
+  bandpass_hz: [1.0, 45.0]
+  epoch_sec: 4.0
+  artifact_threshold_uv: 200.0
+  min_good_epochs: 5
+
+  bands:
+    delta: [1.0, 4.0]
+    theta: [4.0, 8.0]
+    alpha: [8.0, 13.0]
+    beta: [13.0, 30.0]
+    gamma: [30.0, 45.0]
+
+  psd_nperseg_sec: 2.0
+  psd_overlap: 0.5
+
+  pca_components: 50
+  k_range: [2, 10]
+  primary_k: 3
+  spectral_n_neighbors: 15
+
+  n_bootstrap: 1000
+  n_permutations: 1000
+  n_stability: 20
+  stability_fraction: 0.8
+  random_state: 42

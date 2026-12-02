@@ -5,6 +5,7 @@ joblib==1.5.3
 mne==1.11.0
 edfio==0.4.13
 pandas==2.3.3
+openpyxl==3.1.5
 matplotlib==3.10.8
 pyyaml==6.0.3
 pytest==9.0.2
