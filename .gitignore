@@ -13,6 +13,8 @@ __pycache__/
 .DS_Store
 .Rhistory
 configs/local*.yaml
+scripts/local_*.sh
+results_tuep_phase_sweep/
 environment_macos.yaml
 
 /paper
