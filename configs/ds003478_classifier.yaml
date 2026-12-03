@@ -1,0 +1,6 @@
+# Original ds003478 cohort and window checks, with automatic scalp-region groups.
+extends: ds003478_input_selection.yaml
+channels:
+  channel_groups: auto
+selection:
+  historical_records: configs/ds003478_reference_records.csv

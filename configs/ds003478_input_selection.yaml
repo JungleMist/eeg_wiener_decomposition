@@ -1,0 +1,15 @@
+extends: ECMAD.yaml
+paths:
+  results_dir: results/ds003478_input_selection
+wiener:
+  mode: phasegated
+  coherent_gate_enabled: false
+  protected_band_hz: null
+selection:
+  adapter: ds003478
+  historical_records: results/ds003478_coherent_psd_share/recordings.csv
+  positive_label: high BDI (>=20)
+  channel_aliases: {T3: T7, T4: T8, T5: P7, T6: P8}
+  pairs: [[FP1, FP2], [F3, F4], [F7, F8], [C3, C4], [T3, T4], [T5, T6], [P3, P4], [O1, O2]]
+  phases: [0.02, 0.05, 0.1, 0.3, 0.5, 1.0, 3.141592653589793]
+  feature_nperseg: 250

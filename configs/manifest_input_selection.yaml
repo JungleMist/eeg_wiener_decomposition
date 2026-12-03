@@ -1,0 +1,11 @@
+# Generic labeled EEG recordings, using the 19-channel layout of the benchmark.
+extends: ds003478_input_selection.yaml
+paths:
+  results_dir: results/ecmad_input_selection
+channels:
+  channel_groups: auto
+selection:
+  adapter: manifest
+  positive_label: "1"
+execution:
+  workers: 4

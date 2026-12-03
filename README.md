@@ -7,6 +7,13 @@ Its current core implementation uses channel-group matrix-adaptive vector Wiener
 decomposition. Scripts 01–07 support both the TUH EEG Epilepsy Corpus (TUEP) and
 TUH Abnormal EEG Corpus (TUAB) as downstream evaluation tracks.
 
+The [ECMAD–XGBoost input selector](docs/ecmad_input_selection.md) selects the
+power and connectivity inputs independently using subject-grouped validation.
+Its ds003478 configuration compares the resulting soft vote with a Raw baseline.
+Run `python -m eeg_bg.ecmad_classifier --input records.csv --config configs/manifest_input_selection.yaml`
+in the `eeg_pipeline` environment to train the selector and print the final
+subject-level holdout metrics as JSON.
+
 ---
 
 ## Table of Contents
