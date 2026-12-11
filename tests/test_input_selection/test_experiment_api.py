@@ -51,6 +51,6 @@ def test_labeled_manifest_returns_final_subject_metrics(tmp_path):
     assert metrics["recall"] == recall_score(pred.label, pred.auto_prediction)
     assert metrics["auroc"] == roc_auc_score(pred.label, pred.auto)
     bundle = joblib.load(directory / "model.joblib")
-    assert bundle["config"]["channels"]["regional_groups"] == {"frontal": ["F3", "F4"]}
+    assert bundle["config"]["channels"]["regional_groups"] == {"prefrontal": ["F3", "F4"]}
     probability = predict_records(bundle, [tmp_path / "8_raw.fif"])["probability"]
     np.testing.assert_allclose(probability, pred.set_index("participant").loc["p8", "auto"])

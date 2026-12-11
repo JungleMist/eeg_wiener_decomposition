@@ -1,0 +1,18 @@
+extends: adaptive_fusion.yaml
+
+# Phase 5: Top-K joint representation and fusion optimisation.
+experiment:
+  name: joint_search
+  stage: phase5
+
+selection:
+  search: independent
+  fusion:
+    strategy: regularized_oof
+    regularization: 0.05
+    grid_size: 101
+  joint:
+    k: 3
+    sensitivity_k: [1, 3, 5]
+    regularization: 0.05
+    grid_size: 101

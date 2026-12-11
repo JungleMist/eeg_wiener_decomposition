@@ -2,15 +2,24 @@
 
 from collections import defaultdict
 
-# Keep frontotemporal boundary electrodes in both neighborhoods. ECMAD already
-# fuses multiple estimates for a target using its group coherence scores.
+# Four regions replicate the fixed ECMAD groups of the benchmark experiments:
+# prefrontal, left/right temporal-central and occipitoparietal. Every pool is a
+# superset of all electrodes that can belong to its region, so any 10-20, 10-10
+# or 10-5 layout is resolved by intersecting the pools with that layout.
+# Boundary electrodes stay in both neighbouring regions (F3/F4 in prefrontal and
+# the lateral regions, P3/P4 in the lateral regions and occipitoparietal)
+# because ECMAD fuses overlapping candidates with its group coherence scores.
+# Midline electrodes follow their row: FZ joins prefrontal, CZ and FCZ join the
+# left temporal-central region, PZ and CPZ join occipitoparietal.
 _REGION_ELECTRODES = {
-    "frontal": "FP1 FPZ FP2 FP9 FP10 AF9 AF7 AF5 AF3 AF1 AFZ AF2 AF4 AF6 AF8 AF10 F7 F5 F3 F1 FZ F2 F4 F6 F8",
-    "left_temporal": "F7 F9 FT7 FT9 T7 T9 TP7 TP9 P7 P9",
-    "right_temporal": "F8 F10 FT8 FT10 T8 T10 TP8 TP10 P8 P10",
-    "central": "FC5 FC3 FC1 FCZ FC2 FC4 FC6 C5 C3 C1 CZ C2 C4 C6",
-    "parietal": "CP5 CP3 CP1 CPZ CP2 CP4 CP6 P5 P3 P1 PZ P2 P4 P6",
-    "occipital": "PO9 PO7 PO5 PO3 PO1 POZ PO2 PO4 PO6 PO8 PO10 O1 OZ O2 IZ",
+    "prefrontal": "FP1 FPZ FP2 FP9 FP10 AF9 AF7 AF5 AF3 AF1 AFZ AF2 AF4 AF6 AF8 AF10 "
+                  "F9 F7 F5 F3 F1 FZ F2 F4 F6 F8 F10",
+    "left_temporal_central": "F1 F3 F5 FC1 FC3 FC5 FCZ FT7 FT9 T7 T9 C1 C3 C5 CZ "
+                             "TP7 TP9 CP1 CP3 CP5 P1 P3 P5 P7 P9",
+    "right_temporal_central": "F2 F4 F6 FC2 FC4 FC6 FT8 FT10 T8 T10 C2 C4 C6 "
+                              "TP8 TP10 CP2 CP4 CP6 P2 P4 P6 P8 P10",
+    "occipitoparietal": "CP5 CP3 CP1 CPZ CP2 CP4 CP6 P5 P3 P1 PZ P2 P4 P6 "
+                        "PO9 PO7 PO5 PO3 PO1 POZ PO2 PO4 PO6 PO8 PO10 O1 OZ O2 IZ I1 I2",
 }
 _TEMPORAL_ALIASES = {"T3": "T7", "T4": "T8", "T5": "P7", "T6": "P8"}
 

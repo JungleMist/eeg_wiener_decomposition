@@ -1,0 +1,19 @@
+extends: adaptive_fusion.yaml
+
+# Phase 6: participant-level nested cross-validation and ablations.
+experiment:
+  name: nested_cv
+  stage: phase6
+
+selection:
+  nested:
+    outer_folds: 5
+    inner_folds: 3
+    outer_seed: 43
+    primary_method: M9
+    reference_method: M3
+    fixed_source: baseline
+  joint:
+    k: 3
+    regularization: 0.05
+    grid_size: 101

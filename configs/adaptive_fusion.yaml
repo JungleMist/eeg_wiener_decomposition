@@ -1,0 +1,111 @@
+extends: default.yaml
+
+# Dataset-adaptive ECMAD-XGBoost framework.  The ERP-CORE Flankers (ERN)
+# dataset supplies trial-level congruent/incongruent labels; every split is
+# participant-disjoint.  This file is the parent of the baseline, joint-search
+# and nested-CV experiment configs.
+paths:
+  data_root: ~/Data/ERP_CORE
+  results_dir: results/erpcore_flanker_adaptive
+
+dataset:
+  active: erp_core
+  erp_core:
+    task: ERN
+    line_freq: 60.0
+    sfreq: 250.0
+    bandpass: [0.5, 45.0]
+    epoch_length_sec: 12.0
+    artifact_uv: 250.0
+    min_trials_per_class: 30
+    epoch: {tmin: -0.2, tmax: 0.8, baseline: [-0.2, 0.0]}
+    channels:
+      - FP1
+      - F3
+      - F7
+      - FC3
+      - C3
+      - C5
+      - P3
+      - P7
+      - P9
+      - PO7
+      - PO3
+      - O1
+      - Oz
+      - Pz
+      - CPz
+      - FP2
+      - Fz
+      - F4
+      - F8
+      - FC4
+      - FCz
+      - Cz
+      - C4
+      - C6
+      - P4
+      - P8
+      - P10
+      - PO8
+      - PO4
+      - O2
+    channel_groups:
+      - [FP1, FP2, F7, F8, Fz, FCz]
+      - [F3, FC3, C3, C5, P3]
+      - [F4, FC4, C4, C6, P4]
+      - [P7, P9, PO7, PO3, O1]
+      - [P8, P10, PO8, PO4, O2]
+      - [Cz, CPz, Pz, Oz]
+    pairs:
+      - [FP1, FP2]
+      - [F3, F4]
+      - [F7, F8]
+      - [FC3, FC4]
+      - [C3, C4]
+      - [C5, C6]
+      - [P3, P4]
+      - [P7, P8]
+      - [P9, P10]
+      - [PO7, PO8]
+      - [PO3, PO4]
+      - [O1, O2]
+    phases: [0.02, 0.05, 0.1, 0.3, 0.5, 1.0, 3.141592653589793]
+    branches: [specific, coherent, combo]
+    power_nperseg: 250
+    connectivity_nperseg: 64
+    ica_components: 15
+    ica_correlation_threshold: 0.5
+    wiener:
+      mode: phasegated
+      nperseg: 250
+      freq_band: [0.5, 30.0]
+      coherence_threshold: 0.15
+      coherent_gate_enabled: false
+      coherent_gate_threshold_uv: 60.0
+      protected_band_hz: [5.0, 20.0]
+      filter_magnitude_threshold: 50.0
+      overlap_policy: coherence_weighted
+
+selection:
+  adapter: erp_core_flanker
+  positive_label: incongruent
+  test_fraction: 0.2
+  folds: 3
+  random_state: 42
+  search: independent
+  search_phases: null
+  bootstrap_samples: 2000
+  confidence: 0.95
+  fusion:
+    strategy: power_law
+    tau: 0.1
+    gamma: 2.0
+    effect_threshold: 0.01
+    regularization: 0.05
+    grid_size: 101
+  xgboost: {}
+
+execution:
+  workers: 16
+  threads: 4

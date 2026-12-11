@@ -43,9 +43,9 @@ print(result["selected"], result["metrics"]["auroc"])
 
 两个分类器配置均启用 `channels.channel_groups: auto`。给定有序导联列表即可生成 ECMAD
 组，模型会将分组结果写入运行清单和模型包的 `config.channels.regional_groups`。
-例如，以下布局产生额区 `[Fp1, Fp2, F7, F8]`、左颞区 `[F7, T7, P7]`、
-右颞区 `[F8, T8, P8]`、中央区 `[C3, Cz, C4]`、顶区 `[P3, Pz, P4]`、
-枕区 `[O1, O2]`。
+自动模式固定分为四个区：前额、左颞中央、右颞中央、枕顶。例如，以下布局产生
+前额 `[Fp1, Fp2, F7, F8]`、左颞中央 `[T7, P7, C3, Cz, P3]`、
+右颞中央 `[T8, P8, C4, P4]`、枕顶 `[P3, Pz, P4, O1, O2]`。
 
 ```yaml
 channels:
@@ -53,8 +53,12 @@ channels:
   channel_groups: auto
 ```
 
-分组是按头皮电极位置定义的工程规则。额区含额极、AF 和额部电极；FC 归中央区，
-CP 归顶区，PO 归枕区。F7/F8 同时参加额区与同侧颞区，沿用 ECMAD 的相干性加权融合。
+每个区的候选电极池都是超集，覆盖 10-20、10-10 与 10-5 的全部电极，再与该数据集的
+实际布局求交得到该数据集的分组。前额含 FP、AF 和 F 行（含 Fz）；左/右颞中央含同侧
+F 行内侧（F1–F6）、FC、FT、T、C、TP、CP 与 P 行电极，左区另含中线 Cz 与 FCz；
+枕顶含 CP、P 行内侧、PO 与 O 行（含 Pz 与 CPz）。F3/F4 同时参加前额与同侧区，
+P3/P4 同时参加同侧区与枕顶，沿用 ECMAD 的相干性加权融合。19 导联布局的自动分组与
+TUAB/TUEP 脚本中固定的四组完全一致（组内按布局顺序排列）。
 兼容 T3/T4/T5/T6 与 T7/T8/P7/P8 的新旧命名、大小写，以及常见 EEG 前缀和
 -REF/-AR/-LE 后缀。新旧命名依据 [IFCN 电极命名规范](https://doi.org/10.1016/j.clinph.2017.06.254)。
 
@@ -80,6 +84,17 @@ conda run --no-capture-output -n eeg_pipeline python scripts/run_ecmad_input_sel
 运行清单记录源文件标识、依赖版本、有效配置及实现指纹。配置或指纹变化时使用新目录。
 `all --smoke` 仅使用原开发集的十名受试者，八人用于交叉验证、两人用于模拟测试，
 输出目录自动增加 `_smoke` 后缀。正式 holdout 保留至模型冻结后。
+
+可选地在 `selection` 中加入 `fusion` 块以启用非等权融合：
+
+```yaml
+selection:
+  fusion: {strategy: power_law, tau: 0.1, gamma: 2.0}
+```
+
+`strategy` 支持 `equal`、`hard`、`power_law`。缺少该块时保持原有 0.5:0.5
+等权行为，历史 ds003478 结果可复现。融合权重写入 `selection.json` 与
+`model.joblib`，预测和评估都使用同一冻结权重。
 
 ## 对一个新受试者预测
 

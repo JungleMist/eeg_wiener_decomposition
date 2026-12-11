@@ -16,10 +16,10 @@ def test_regions_for_standard_and_extended_names():
     cfg["channels"]["standard_19"] = layout
     channels = resolve_group_config(cfg)["channels"]
     assert channels["regional_groups"] == {
-        "frontal": ["Fp1", "Fp2", "F7", "F8"],
-        "left_temporal": ["F7", "T3", "T5"],
-        "right_temporal": ["F8", "T8", "P8"],
-        "central": ["Cz", "FC3"], "parietal": ["CPz", "P3"], "occipital": ["O1", "POz"],
+        "prefrontal": ["Fp1", "Fp2", "F7", "F8"],
+        "left_temporal_central": ["T3", "T5", "Cz", "FC3", "P3"],
+        "right_temporal_central": ["T8", "P8"],
+        "occipitoparietal": ["CPz", "P3", "O1", "POz"],
     }
     assert channels["passthrough"] == ["A1", "F3-C3"]
     assert resolve_group_config(cfg)["selection"]["pairs"][4] == ["T3", "T8"]

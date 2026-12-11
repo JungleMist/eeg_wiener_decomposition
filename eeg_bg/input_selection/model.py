@@ -9,6 +9,12 @@ from sklearn.metrics import (average_precision_score, balanced_accuracy_score, c
 from xgboost import XGBClassifier
 
 from .dataset import FAMILIES, atomic, cache_partition, record_path, requests_for, write_csv, write_json
+from .fusion import (
+    equal_weights,
+    fuse_predictions,
+    hard_weights,
+    power_law_weights,
+)
 from .signals import bank, conditions, feature_names, recording_features
 
 
@@ -56,6 +62,32 @@ def threshold(labels, probability):
                                                 abs(t-.5), t)))
 
 
+def selection_weights(cfg, labels, oof, selected):
+    """Frozen fusion weights for the legacy participant-level selector.
+
+    The default remains equal weighting so historical ds003478 runs reproduce
+    exactly.  A ``selection.fusion`` block opts into hard or power-law fusion.
+    """
+    spec = cfg['selection'].get('fusion') or {}
+    strategy = str(spec.get('strategy', 'equal'))
+    if strategy == 'equal':
+        return equal_weights()
+    auc_power = roc_auc_score(labels, oof['power', selected['power']])
+    auc_connectivity = roc_auc_score(
+        labels, oof['connectivity', selected['connectivity']]
+    )
+    if strategy == 'hard':
+        return hard_weights(auc_power, auc_connectivity)
+    if strategy == 'power_law':
+        return power_law_weights(
+            auc_power,
+            auc_connectivity,
+            float(spec.get('tau', 0.1)),
+            float(spec.get('gamma', 2.0)),
+        )
+    raise ValueError(f'Unsupported legacy fusion strategy: {strategy}')
+
+
 def select(cfg, records, out, run_id):
     candidates = list(conditions(cfg))
     models = [(f,k) for f in FAMILIES for k,_,_ in candidates]
@@ -85,9 +117,17 @@ def select(cfg, records, out, run_id):
         ranked = sorted(scores.values(), reverse=True)
         gaps[family] = ranked[0]-ranked[1]
         print(f'{family}: {selected[family]} (three-fold AUROC {scores[selected[family]]:.4f})', flush=True)
+    weights = selection_weights(cfg, subjects.label, all_oof, selected)
     thresholds = {}
-    for name, mapping in (('auto',selected), ('raw',{f:'raw' for f in FAMILIES})):
-        prediction = sum(all_oof[f,k] for f,k in mapping.items()) / 2
+    for name, mapping, vote in (
+        ('auto', selected, weights),
+        ('raw', {f: 'raw' for f in FAMILIES}, weights),
+    ):
+        prediction = fuse_predictions(
+            all_oof['power', mapping['power']].to_numpy(),
+            all_oof['connectivity', mapping['connectivity']].to_numpy(),
+            vote,
+        )
         thresholds[name] = threshold(subjects.label, prediction)
     output = subjects.copy()
     for (family, key), values in all_oof.items():
@@ -95,7 +135,8 @@ def select(cfg, records, out, run_id):
     write_csv(out/'development_oof.csv', output.reset_index())
     write_csv(out/'leaderboard.csv', pd.DataFrame(leaderboard).sort_values(['family','mean_auroc'], ascending=[True,False]))
     write_json(out/'selection.json', dict(run_id=run_id, selected=selected, thresholds=thresholds,
-                                         top_two_gap=gaps, candidate_fits=len(models)*3))
+                                         fusion=weights.as_dict(), top_two_gap=gaps,
+                                         candidate_fits=len(models)*3))
 
 
 def fit(cfg, records, out, run_id):
@@ -111,8 +152,11 @@ def fit(cfg, records, out, run_id):
         names = feature_names(cfg, family)
         columns[key] = ([f'{branch}/{n}' for branch in ('coherent','specific') for n in names]
                         if candidate.startswith('combo_') else names)
+    fusion_weights = selection.get('fusion') or equal_weights().as_dict()
     bundle = dict(**selection, config=cfg, models=estimators, columns=columns, params=PARAMS,
-                  positive_label=cfg['selection']['positive_label'], vote_weights=[.5,.5])
+                  positive_label=cfg['selection']['positive_label'],
+                  vote_weights=[float(fusion_weights['power']), float(fusion_weights['connectivity'])])
+    bundle.setdefault('fusion', fusion_weights)
     with atomic(out/'model.joblib') as f:
         joblib.dump(bundle, f)
 
@@ -131,7 +175,8 @@ def predict_records(bundle, paths):
     if not probs['power']:
         raise ValueError('No accepted EEG windows')
     result = {f:float(np.mean(p)) for f,p in probs.items()}
-    result['probability'] = float(np.mean(list(result.values())))
+    vote = bundle.get('vote_weights', [.5, .5])
+    result['probability'] = float(vote[0]*result['power'] + vote[1]*result['connectivity'])
     result['threshold'] = bundle['thresholds']['auto']
     result['prediction'] = int(result['probability'] >= result['threshold'])
     return result
@@ -169,8 +214,9 @@ def evaluate(cfg, records, out, run_id, workers, smoke):
             pred = bundle['models'][f,k].predict_proba(matrices[f,k])[:,1].astype(float)
             df[f'{name}_{f}'] = aggregate(rows,pred)
     metrics = {}
+    vote = bundle.get('vote_weights', [.5, .5])
     for name in ('auto','raw'):
-        df[name] = (df[name+'_power'] + df[name+'_connectivity'])/2
+        df[name] = vote[0]*df[name+'_power'] + vote[1]*df[name+'_connectivity']
         df[name+'_prediction'] = (df[name] >= bundle['thresholds'][name]).astype(int)
         metrics[name] = summary(df.label, df[name], bundle['thresholds'][name])
     delta = metrics['auto']['auroc']-metrics['raw']['auroc']
