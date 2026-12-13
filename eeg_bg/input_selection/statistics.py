@@ -6,12 +6,12 @@ predictions and keeps each participant's class composition intact.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy.stats import rankdata
 
-from .fusion import _weights_from_difference
+from .fusion import FusionWeights, _weights_from_difference, gated_power_law_weights
 
 
 @dataclass(frozen=True)
@@ -26,6 +26,15 @@ class PairedBootstrapResult:
     auc_a_samples: np.ndarray
     auc_b_samples: np.ndarray
     deltas: np.ndarray
+
+    def gated_weights(self, tau: float = 0.1, gamma: float = 2.0) -> FusionWeights:
+        """Keep the point estimates and interval on the same AUROC scale."""
+        weights = gated_power_law_weights(
+            self.auc_a, self.auc_b, self.ci_low, self.ci_high, tau, gamma
+        )
+        return replace(weights, detail={
+            **weights.detail, "confidence": 0.95, "bootstrap_samples": self.n_boot,
+        })
 
     def as_dict(self) -> dict:
         return {
@@ -221,6 +230,24 @@ def paired_subject_bootstrap(
         auc_b_samples=auc_b_values,
         deltas=delta_values,
     )
+
+
+def participant_fusion_weights(
+    labels, power, connectivity, tau: float = 0.1, gamma: float = 2.0,
+    n_boot: int = 2000, seed: int = 42,
+) -> FusionWeights:
+    """Pooled OOF fusion for one aligned row per development participant."""
+    labels = np.asarray(labels)
+    if labels.ndim != 1 or set(labels.tolist()) != {0, 1}:
+        raise ValueError("Fusion requires both binary classes")
+    for scores in (power, connectivity):
+        if np.shape(scores) != labels.shape or not np.isfinite(scores).all():
+            raise ValueError("Expected aligned finite participant probabilities")
+    paired = paired_subject_bootstrap(
+        labels, power, connectivity, np.arange(len(labels)), n_boot=n_boot,
+        seed=seed, strata=labels,
+    )
+    return paired.gated_weights(tau, gamma)
 
 
 def holm_adjust(p_values: list[float]) -> list[float]:

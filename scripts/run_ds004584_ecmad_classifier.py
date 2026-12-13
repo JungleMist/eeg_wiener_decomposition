@@ -8,8 +8,8 @@ Protocol
   Each subject is validated exactly once and the test set is identical in all
   folds, following the earlier dataset-specific ECMAD classifiers.
 * Two independent feature lines, ``power`` and ``connectivity``.  Every line
-  is modelled by its own XGBoost and the lines are never concatenated or
-  fused; they are reported separately.
+  is modelled by its own XGBoost. The report retains both lines and adds
+  a separate probability fusion using development-only weights.
 * ECMAD classifier: per line, the phase/branch candidate is selected among
   ``coherent`` and ``specific`` for seven phase gates by pooled out-of-fold
   validation AUROC.  ``raw`` and ``combo`` are not part of the search.

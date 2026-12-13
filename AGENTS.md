@@ -483,8 +483,9 @@ protocol as `run_{tuab,tuep,tdbrain}_ecmad_classifier.py`.
 - The search space is `ecmad_{phase}_{specific|coherent}` only (7 phase gates
   × 2 branches); raw and combo are never searched. Power (per-channel relative
   and log band power) and connectivity (homotopic coherence and PLV) are two
-  independent lines, each selecting its own candidate; they are reported
-  separately and are never concatenated or fused.
+  independent lines, each selecting its own candidate. Analysis and report
+  stages retain the per-line tables and add separate probability fusion for
+  each method in `summary/fusion_metrics.csv` and `predictions/test_fusion.csv`.
 - Preprocessing: layout average reference, 0.5–40 Hz, 125 Hz, non-overlapping
   4 s feature windows and a Raw-derived ±200 µV mask shared by every method
   (at least 5 windows). The 20 s/200 µV rule of the TUAB/TUEP classifiers
@@ -551,6 +552,22 @@ protocol as `run_{tuab,tuep,tdbrain}_ecmad_classifier.py`.
   **These numbers predate cache key v4**: ECMAD was run with the 5–20 Hz
   protected band and the cap of 50. They do not describe the current
   configuration and must be regenerated before they are quoted.
+
+### ECMAD classifier probability fusion
+
+`configs/ds003478_input_selection.yaml` (including both derived classifier
+configs) and `configs/adaptive_fusion.yaml` default to
+`selection.fusion.strategy: gated_power_law`, tau 0.1 and gamma 2.
+Freeze weights and decision thresholds on paired development OOF predictions,
+separately for ECMAD and Raw. At a tie use equal weights. Drop the weaker
+line if the absolute AUROC gap d reaches tau or the paired 95% bootstrap
+interval excludes zero in the observed direction. Otherwise its weight is
+`0.5 * (1 - (d / tau) ** gamma)`. Participant-level paths use class-stratified
+subject bootstrap on pooled OOF scores. The Flankers adaptive runner uses
+subject clusters and mean fold AUROC (Phase 2 bundle, Phase 6 ablation M10).
+The corrected curve also feeds the regularized search prior. Historical
+bundles retain their stored weights. These rules apply only to classifiers
+with separate power and connectivity probabilities.
 
 ### ECMAD classifier gate policy
 

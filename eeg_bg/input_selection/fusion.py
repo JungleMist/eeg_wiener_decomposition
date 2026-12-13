@@ -16,6 +16,7 @@ STRATEGIES = (
     "equal",
     "hard",
     "power_law",
+    "gated_power_law",
     "confidence_power_law",
     "oof_search",
     "regularized_oof",
@@ -77,16 +78,19 @@ def _weights_from_difference(
     """Power-law controller on a signed AUROC difference.
 
     At ``|difference| = 0`` both pipelines receive 0.5.  The weaker weight
-    follows ``0.5 * (1 - |d| / tau) ** gamma`` and reaches zero when the
+    follows ``0.5 * (1 - (|d| / tau) ** gamma)`` and reaches zero when the
     difference equals ``tau``.  ``gamma > 1`` makes the weak weight fall
     increasingly fast as the evidence approaches the threshold.
     """
-    if tau <= 0.0 or gamma < 0.0:
+    if not np.isfinite([difference, tau, gamma]).all() or tau <= 0.0 or gamma < 0.0:
         raise ValueError("tau must be positive and gamma non-negative")
-    if abs(difference) >= tau:
+    if difference == 0.0:
+        return 0.5, 0.5
+    # Decimal AUROCs such as 0.7 - 0.6 can round just below 0.1.
+    if abs(difference) >= tau or np.isclose(abs(difference), tau, rtol=1e-14, atol=0):
         return (1.0, 0.0) if difference > 0 else (0.0, 1.0)
     fraction = abs(difference) / tau
-    weak = 0.5 * (1.0 - fraction) ** gamma
+    weak = 0.5 * (1.0 - fraction ** gamma) if gamma else 0.5
     if difference >= 0.0:
         return (1.0 - weak, weak)
     return (weak, 1.0 - weak)
@@ -112,6 +116,36 @@ def power_law_weights(
             "effective_difference": difference,
         },
     )
+
+
+def gated_power_law_weights(
+    auc_power: float,
+    auc_connectivity: float,
+    ci_low: float,
+    ci_high: float,
+    tau: float = 0.1,
+    gamma: float = 2.0,
+) -> FusionWeights:
+    """Use the paired development AUROC difference CI or gap to drop a line."""
+    if not (0 <= auc_power <= 1 and 0 <= auc_connectivity <= 1):
+        raise ValueError("Both AUROCs must lie in [0, 1]")
+    if not np.isfinite([ci_low, ci_high]).all() or ci_low > ci_high:
+        raise ValueError("Expected an ordered finite paired AUROC difference CI")
+    if gamma <= 1:
+        raise ValueError("gated_power_law requires gamma > 1 for accelerating decay")
+    difference = float(auc_power - auc_connectivity)
+    power, connectivity = _weights_from_difference(difference, tau, gamma)
+    at_cutoff = min(power, connectivity) == 0.0
+    significant = (difference > 0 and ci_low > 0) or (difference < 0 and ci_high < 0)
+    if significant:
+        power, connectivity = (1.0, 0.0) if difference > 0 else (0.0, 1.0)
+    return FusionWeights(power, connectivity, "gated_power_law", {
+        "auc_power": float(auc_power), "auc_connectivity": float(auc_connectivity),
+        "auc_difference": difference, "tau": float(tau), "gamma": float(gamma),
+        "ci_low": float(ci_low), "ci_high": float(ci_high),
+        "significant": bool(significant), "at_cutoff": at_cutoff,
+        "hard_gate": bool(significant or at_cutoff),
+    })
 
 
 def confidence_power_law_weights(

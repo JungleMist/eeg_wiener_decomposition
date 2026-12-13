@@ -32,7 +32,7 @@ print(result["selected"], result["metrics"]["auroc"])
 选中的输入；`metrics` 包含受试者级 AUROC 及 95% 区间、AP、准确率、平衡准确率、
 精确率、召回率（灵敏度）、特异度、阳性类 F1、冻结阈值和混淆矩阵。
 没有预测阳性时精确率取 0。每个输入清单必须包含标签和划分。
-单个无标签受试者可用下文的 `predict` 入口获得概率。
+单个无标签受试者可用下文的 `predict_records` 获得概率。
 
 标准输出与运行目录中的 `final_metrics.json` 内容一致。产物保存在
 `<paths.results_dir>/runs/<运行指纹>/`，完整目录见运行日志。相同输入和配置再次
@@ -65,47 +65,52 @@ TUAB/TUEP 脚本中固定的四组完全一致（组内按布局顺序排列）�
 布局只应列出参与分析的单极 EEG 电极。只剩一根导联的区域无法估计通道间成分；
 单个记录缺导联时按组内实际可用导联计算，至少需要两根。没有进入任何有效组的导联
 在分解阶段保留于 specific，coherent 为零。显式传入二维导联列表可使用自定义分组。
-连接性特征的同源电极对仍由 `selection.pairs` 指定。复现此前四个固定组的
-ds003478 分类实验可使用 `configs/ds003478_input_selection.yaml`。
+连接性特征的同源电极对仍由 `selection.pairs` 指定。沿用此前 ds003478 的四个固定组
+可使用 `configs/ds003478_input_selection.yaml`，此配置也已启用自适应融合。
 
-## 分阶段运行原实验
+## 自适应概率融合
 
-在项目根目录使用 `eeg_pipeline` 环境。首次 ds003478 实验读取
-`~/Data/ds003478-1.1.0`，并对照历史记录清单逐记录核对保留窗数。
-运行结果写入 `results/ds003478_input_selection/`。
-
-```bash
-conda run --no-capture-output -n eeg_pipeline python scripts/run_ecmad_input_selection.py all --workers 4
-```
-
-阶段依次为 `prepare`（只缓存开发集特征）、`select`（共用受试者三折）、
-`fit`（全开发集重训两位优胜者与 Raw 对照）、`evaluate`（处理 holdout 和统计）。
-单独调用任一阶段时使用相同配置与输出目录。记录级特征写入采用原子替换。
-运行清单记录源文件标识、依赖版本、有效配置及实现指纹。配置或指纹变化时使用新目录。
-`all --smoke` 仅使用原开发集的十名受试者，八人用于交叉验证、两人用于模拟测试，
-输出目录自动增加 `_smoke` 后缀。正式 holdout 保留至模型冻结后。
-
-可选地在 `selection` 中加入 `fusion` 块以启用非等权融合：
+通用清单和 ds003478 配置继承以下默认值。
 
 ```yaml
 selection:
-  fusion: {strategy: power_law, tau: 0.1, gamma: 2.0}
+  fusion: {strategy: gated_power_law, tau: 0.1, gamma: 2.0}
+  bootstrap_samples: 2000
 ```
 
-`strategy` 支持 `equal`、`hard`、`power_law`。缺少该块时保持原有 0.5:0.5
-等权行为，历史 ds003478 结果可复现。融合权重写入 `selection.json` 与
-`model.joblib`，预测和评估都使用同一冻结权重。
+每条管线按三折验证 AUROC 均值选择输入。随后合并各折的开发集折外预测，
+每人一对概率。记 Δ 为功率 AUROC 减去连接性 AUROC，d = |Δ|。
+按类别分层、按受试者配对重采样 2,000 次（种子 42），计算 Δ 的 95% 百分位区间。
+
+- 两者持平时各占 0.5。
+- d ≥ τ，或区间严格排除零且方向与 Δ 一致时，仅保留较高 AUROC 的管线。
+- 其余情况下，较弱管线权重为 `0.5 × (1 − (d / τ)^γ)`，较强管线取余量。
+  γ 必须大于 1。默认 γ = 2 时，d 为 0.025、0.05、0.075 时弱管线依次占
+  0.46875、0.375、0.21875。
+
+最终概率为两条管线概率的加权和。自动选择模型与 Raw 对照各自用开发集预测确定
+权重和最大化平衡准确率的阈值。留出评估和无标签推理复用冻结值。
+`selection.json`、`model.joblib` 和 `final_metrics.json` 的 `fusion` 与
+`raw_fusion` 记录权重、开发集 AUROC、差值区间及触发条件。
+区间基于已选候选的固定折外预测，未计入候选筛选和重训的不确定性。
+显著性仅用于定权，评估增益需要另与等权或单支预测配对比较。
+
+仍可选 `equal`、`hard` 或仅使用差值的 `power_law`。旧配置未指定融合策略时保持等权。
+本次修正了 `power_law` 曲线，旧公式 `0.5 × (1 − d / τ)^γ` 在 γ > 1 时下降逐渐减慢。
+旧模型包沿用保存的权重。新实验会使用新的运行指纹。
 
 ## 对一个新受试者预测
 
-向 `--input` 传入同一受试者的一条或多条原始 EEG 记录（SET、EDF 或 FIF）。
-传入 SET 时将配套 FDT 放在原位置。预测入口从模型包恢复通道顺序、参考、滤波、
-分解参数、特征和阈值，输出两个单支概率、等权概率和二元判定。
+同一人的一条或多条原始 EEG 记录可直接传给 `predict_records`。
+模型包恢复通道顺序、预处理、分解、特征、两条管线的权重与分类阈值。
+输出包含两条单支概率、融合概率和二元判定。
 
-```bash
-conda run -n eeg_pipeline python scripts/run_ecmad_input_selection.py predict \
-  --bundle results/ds003478_input_selection/model.joblib \
-  --input ~/Data/ds003478-1.1.0/sub-001/eeg/sub-001_task-Rest_run-01_eeg.set
+```python
+import joblib
+from eeg_bg.input_selection.model import predict_records
+
+bundle = joblib.load("/path/to/run/model.joblib")
+print(predict_records(bundle, ["/path/to/recording.edf"]))
 ```
 
 ## 接入其他二分类数据集

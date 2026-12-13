@@ -98,7 +98,7 @@ selection:
   bootstrap_samples: 2000
   confidence: 0.95
   fusion:
-    strategy: power_law
+    strategy: gated_power_law
     tau: 0.1
     gamma: 2.0
     effect_threshold: 0.01

@@ -36,10 +36,42 @@ def test_power_law_is_monotone_and_accelerating():
         for difference in (0.0, 0.05, 0.10, 0.15, 0.20)
     ]
     assert weights == sorted(weights)
-    drops = np.diff(weights)
-    # The strong-pipeline weight rises with diminishing increments, which is
-    # equivalent to the weak weight falling at an accelerating rate.
-    assert np.all(np.diff(drops) <= 1e-12)
+    assert np.all(np.diff(weights, n=2) > 0)
+
+
+@pytest.mark.parametrize("gap,weak", [
+    (0, .5), (.025, .46875), (.05, .375), (.075, .21875), (.1, 0), (.12, 0),
+])
+def test_gated_curve_when_ci_includes_zero(gap, weak):
+    for p, c, expected in ((.6 + gap, .6, 1 - weak), (.6, .6 + gap, weak)):
+        vote = fusion.gated_power_law_weights(p, c, -.2, .2)
+        assert vote.power == pytest.approx(expected)
+        assert vote.connectivity == pytest.approx(1 - expected)
+        assert vote.detail["hard_gate"] is (weak == 0)
+        assert vote.detail["significant"] is False
+        if weak == 0:
+            assert min(vote.power, vote.connectivity) == 0
+
+
+def test_gated_significance_overrides_small_gap_only_when_ci_excludes_zero():
+    positive = fusion.gated_power_law_weights(.72, .70, .001, .04)
+    negative = fusion.gated_power_law_weights(.70, .72, -.04, -.001)
+    assert positive.power == negative.connectivity == 1
+    assert positive.connectivity == negative.power == 0
+    assert positive.detail["significant"] and not positive.detail["at_cutoff"]
+    boundary = fusion.gated_power_law_weights(.72, .70, 0, .04)
+    assert boundary.connectivity == pytest.approx(.48)
+    assert not boundary.detail["hard_gate"]
+
+
+@pytest.mark.parametrize("change", [
+    {"tau": 0}, {"gamma": 1}, {"gamma": np.nan}, {"auc_power": np.nan},
+    {"auc_connectivity": 1.1}, {"ci_low": .2}, {"ci_high": np.inf},
+])
+def test_gated_rejects_invalid_evidence_or_parameters(change):
+    args = dict(auc_power=.7, auc_connectivity=.68, ci_low=-.1, ci_high=.1)
+    with pytest.raises(ValueError):
+        fusion.gated_power_law_weights(**{**args, **change})
 
 
 def test_power_law_reaches_equal_at_zero_and_gamma_zero():

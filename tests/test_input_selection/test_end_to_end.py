@@ -31,7 +31,7 @@ def _config():
     cfg["selection"]["search"] = "independent"
     cfg["selection"]["xgboost"] = {"n_estimators": 5, "max_depth": 2}
     cfg["selection"]["fusion"].update(
-        strategy="power_law", grid_size=11, regularization=0.05
+        grid_size=11, regularization=0.05
     )
     cfg["selection"]["joint"] = {
         "k": 2,
@@ -221,6 +221,10 @@ def test_all_stages_produce_required_artifacts(tmp_path):
     assert (phase2 / "fusion_curve.png").is_file()
     assert (phase2 / "fusion_comparison.csv").is_file()
     assert (phase2 / "model.joblib").is_file()
+    votes = json.loads((phase2 / "fusion_weights.json").read_text())
+    assert votes["chosen_strategy"] == "gated_power_law"
+    assert votes["chosen"]["ci_low"] == votes["development"]["delta"]["ci95_low"]
+    assert votes["chosen"]["auc_power"] == votes["development"]["power_auroc"]
     assert (output / "phase3" / "paired_auc_statistics.json").is_file()
     assert (output / "phase3" / "bootstrap_weights.csv").is_file()
     assert (output / "phase3" / "weight_uncertainty.png").is_file()
@@ -255,6 +259,7 @@ def test_all_stages_produce_required_artifacts(tmp_path):
     )
     assert set(outer.subject_id) == development
     assert not np.isnan(outer["M9"]).any()
+    assert np.isfinite(outer["M10"]).all()
 
     # K=1 joint search must reproduce the independent regularised selection.
     sensitivity = pd.read_csv(phase5 / "topk_sensitivity.csv")

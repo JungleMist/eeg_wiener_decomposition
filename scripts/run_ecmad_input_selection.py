@@ -46,14 +46,7 @@ from eeg_bg.input_selection import (  # noqa: E402
 from eeg_bg.input_selection.dataset import atomic, write_csv, write_json  # noqa: E402
 
 FAMILIES = ("power", "connectivity")
-STRATEGIES = (
-    "equal",
-    "hard",
-    "power_law",
-    "confidence_power_law",
-    "oof_search",
-    "regularized_oof",
-)
+STRATEGIES = fusion.STRATEGIES
 METHODS = (
     "B0",
     "B1",
@@ -68,6 +61,7 @@ METHODS = (
     "M7",
     "M8",
     "M9",
+    "M10",
 )
 METHOD_NAMES = {
     "B0": "Raw Power",
@@ -83,6 +77,7 @@ METHOD_NAMES = {
     "M7": "Independent Search + OOF Search",
     "M8": "Independent Search + Regularized OOF",
     "M9": "Top-K Joint Search + Regularized OOF",
+    "M10": "Independent Search + Gated Power Law",
 }
 PHASE_DIRS = (
     "baseline",
@@ -264,13 +259,16 @@ def _load_oof(path: Path) -> tuple[pd.DataFrame, dict]:
     return frame, oof
 
 
-def _load_search(output: Path):
+def _load_search(output: Path, dev_frame: pd.DataFrame):
     frame, oof = _load_oof(output / "phase1" / "development_oof.csv")
+    keys = ["subject_id", "sample", "label", "fold"]
+    if not np.array_equal(frame[keys].to_numpy(), dev_frame[keys].to_numpy()):
+        raise ValueError("Cached OOF rows and current development view differ")
     leaderboard = pd.read_csv(output / "phase1" / "leaderboard.csv")
     selection_data = json.loads(
         (output / "phase1" / "selection.json").read_text()
     )
-    return frame, oof, leaderboard, selection_data
+    return oof, leaderboard, selection_data
 
 
 def _bootstrap(cfg, labels, power, connectivity, subjects, folds):
@@ -312,6 +310,10 @@ def _weights_for(
         return fusion.power_law_weights(
             auc_power, auc_connectivity, tau, gamma
         )
+    if strategy == "gated_power_law":
+        if bootstrap is None:
+            raise ValueError("gated_power_law requires paired development predictions")
+        return bootstrap.gated_weights(tau, gamma)
     if strategy == "confidence_power_law":
         if bootstrap is None:
             raise ValueError("confidence fusion requires a bootstrap result")
@@ -718,9 +720,7 @@ def stage_search(cfg: dict, data: flanker.FlankerData, output: Path, args) -> No
 def stage_fusion(cfg: dict, data: flanker.FlankerData, output: Path, args) -> None:
     candidates = _search_candidates(cfg)
     dev_frame, dev_banks, hold_frame, hold_banks = _views(data, candidates)
-    oof_frame, oof, leaderboard, selection_data = _load_search(output)
-    if len(oof_frame) != len(dev_frame):
-        raise ValueError("Cached OOF rows and current development view differ")
+    oof, leaderboard, selection_data = _load_search(output, dev_frame)
     selected = selection_data["independent"]["selected"]
     labels = dev_frame.label.to_numpy()
     folds = dev_frame.fold.to_numpy()
@@ -736,7 +736,7 @@ def stage_fusion(cfg: dict, data: flanker.FlankerData, output: Path, args) -> No
             connectivity,
             labels,
             folds,
-            bootstrap if strategy == "confidence_power_law" else None,
+            bootstrap,
         )
         for strategy in STRATEGIES
     }
@@ -753,7 +753,7 @@ def stage_fusion(cfg: dict, data: flanker.FlankerData, output: Path, args) -> No
             raw_connectivity,
             labels,
             folds,
-            raw_bootstrap if strategy == "confidence_power_law" else None,
+            raw_bootstrap,
         )
         for strategy in STRATEGIES
     }
@@ -927,6 +927,7 @@ def stage_fusion(cfg: dict, data: flanker.FlankerData, output: Path, args) -> No
         "run_id": selection_data["run_id"],
         "selected": selected,
         "fusion": weights[chosen].as_dict(),
+        "raw_fusion": raw_weights[chosen].as_dict(),
         "fusion_weights": {
             "power": weights[chosen].power,
             "connectivity": weights[chosen].connectivity,
@@ -1018,6 +1019,8 @@ def _holdout_fusion_statistics(
         [
             ("ecmad:power", "ecmad:power_law", "fusion_vs_single"),
             ("ecmad:connectivity", "ecmad:power_law", "fusion_vs_single"),
+            ("ecmad:power", "ecmad:gated_power_law", "fusion_vs_single"),
+            ("ecmad:connectivity", "ecmad:gated_power_law", "fusion_vs_single"),
             ("ecmad:power", "ecmad:regularized_oof", "fusion_vs_single"),
             (
                 "ecmad:connectivity",
@@ -1165,6 +1168,7 @@ def _research_gains(ablation: pd.DataFrame, complementarity: dict | None = None)
         "Joint Search Gain": get("M9") - get("M8"),
         "Hard Gate Gain": get("M5") - get("M3"),
         "Power Law Gain": get("M4") - get("M3"),
+        "Gated Power Law Gain": get("M10") - get("M3"),
         "Confidence Fusion Gain": get("M6") - get("M4"),
         "OOF Search Gain": get("M7") - get("M3"),
         "Regularized OOF Gain": get("M8") - get("M7"),
@@ -1613,9 +1617,7 @@ def _calibration_metrics(
 def stage_joint(cfg: dict, data: flanker.FlankerData, output: Path, args) -> None:
     candidates = _search_candidates(cfg)
     dev_frame, dev_banks, hold_frame, hold_banks = _views(data, candidates)
-    oof_frame, oof, leaderboard, selection_data = _load_search(output)
-    if len(oof_frame) != len(dev_frame):
-        raise ValueError("Cached OOF rows and development view differ")
+    oof, leaderboard, selection_data = _load_search(output, dev_frame)
     labels = dev_frame.label.to_numpy()
     folds = dev_frame.fold.to_numpy()
     joint_cfg = cfg["selection"].get("joint", {})
@@ -1979,7 +1981,7 @@ def stage_nested(cfg: dict, data: flanker.FlankerData, output: Path, args) -> No
                 selected_connectivity,
                 train_labels,
                 train_folds,
-                bootstrap if strategy == "confidence_power_law" else None,
+                bootstrap,
             )
             for strategy in STRATEGIES
         }
@@ -2001,7 +2003,7 @@ def stage_nested(cfg: dict, data: flanker.FlankerData, output: Path, args) -> No
                 raw_connectivity,
                 train_labels,
                 train_folds,
-                raw_bootstrap if strategy == "confidence_power_law" else None,
+                raw_bootstrap,
             )
             for strategy in STRATEGIES
         }
@@ -2086,6 +2088,9 @@ def stage_nested(cfg: dict, data: flanker.FlankerData, output: Path, args) -> No
                 },
                 weights["regularized_oof"],
             ),
+            "M10": fusion.fuse_predictions(
+                selected_power, selected_connectivity, weights["gated_power_law"]
+            ),
             "M9": _fuse(
                 {
                     "power": oof[("power", joint_pair["power"])],
@@ -2149,6 +2154,7 @@ def stage_nested(cfg: dict, data: flanker.FlankerData, output: Path, args) -> No
             "M7": _fuse(hold_independent, weights["oof_search"]),
             "M8": _fuse(hold_independent, weights["regularized_oof"]),
             "M9": _fuse(hold_joint, joint_weights),
+            "M10": _fuse(hold_independent, weights["gated_power_law"]),
         }
         for method in METHODS:
             outer_predictions[method][valid_mask] = outer_predictions_fold[
@@ -2173,7 +2179,7 @@ def stage_nested(cfg: dict, data: flanker.FlankerData, output: Path, args) -> No
                         joint_pair["power"]
                         if method == "M9"
                         else independent.selected["power"]
-                        if method in {"M3", "M4", "M5", "M6", "M7", "M8"}
+                        if method in {"M3", "M4", "M5", "M6", "M7", "M8", "M10"}
                         else shared.selected["power"]
                         if method == "M2"
                         else fixed_pair["power"]
@@ -2184,7 +2190,7 @@ def stage_nested(cfg: dict, data: flanker.FlankerData, output: Path, args) -> No
                         joint_pair["connectivity"]
                         if method == "M9"
                         else independent.selected["connectivity"]
-                        if method in {"M3", "M4", "M5", "M6", "M7", "M8"}
+                        if method in {"M3", "M4", "M5", "M6", "M7", "M8", "M10"}
                         else shared.selected["connectivity"]
                         if method == "M2"
                         else fixed_pair["connectivity"]

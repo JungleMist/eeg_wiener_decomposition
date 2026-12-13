@@ -3,8 +3,8 @@
 
 Runs ``analyze_ds004584_ecmad_classifier.run_analysis`` (no model is
 retrained), draws the figures and writes ``report.md``.  The ``power`` and
-``connectivity`` lines are reported side by side and are never fused or
-averaged.  Optional sensitivity sections are added when the XGBoost
+``connectivity`` lines are reported side by side with a separate fusion
+table. Optional sensitivity sections are added when the XGBoost
 library-default predictions or the other channel layout are available.
 
 Usage
@@ -704,7 +704,7 @@ def build_report(output: Path, data: dict, candidates: pd.DataFrame, config: dic
 
 本报告把 ECMAD 分类器应用于 ds004584（睁眼静息态，PD vs Control），在同一划分上比较
 Raw、常规 ICA、常规 MWF 与“同 ECMAD 分组”的 xDAWN 四种基线。power 线与 connectivity 线
-各自独立建模并分别报告，两条线之间不做任何拼接或融合。
+各自独立建模并分别报告。第 6 节另列按开发集表现加权的概率融合结果。
 
 - 数据：{discovered.get('PD', 0) + discovered.get('Control', 0)} 名被试（PD {discovered.get('PD', 0)} / Control {discovered.get('Control', 0)}），
   剔除 {n_excluded} 人后分析 {n_dev + n_test} 人（开发集 {n_dev}、锁定测试集 {n_test}），共 {n_windows} 个 {prep['window_sec']:g} s 窗。
@@ -810,6 +810,18 @@ Wiener 类方法（ECMAD、MWF）的滤波器在 20 s 窗上估计，不依赖�
     sections.append("### 两条线的指标汇总（并排，不聚合）\n\n" + wide_summary(metrics) + "\n\n"
                     "![ROC](figures/roc_test.png)\n\n![AUROC](figures/auroc_summary.png)\n")
 
+    sections.append(
+        "### 概率融合\n\n"
+        "每种方法分别使用开发集受试者的折外预测确定权重和分类阈值。"
+        "功率与连接性的 AUROC 差值绝对值 d 达到 0.1，或配对 bootstrap 95% 区间排除零时，"
+        "只使用较强管线。其余情况下较弱管线权重为 0.5 × (1 − (d/0.1)²)。"
+        "区间用于选择权重，未校正候选搜索偏差。测试集比较仅作描述。\n\n"
+        + md_table(["方法", "开发集 ΔAUROC（功率 − 连接性）", "95% 区间", "功率权重",
+                    "连接性权重", "等权测试 AUROC", "加权测试 AUROC"],
+                   [[METHOD_LABELS[r.method], fmt(r.auc_difference),
+                     f"[{fmt(r.ci_low)}, {fmt(r.ci_high)}]", fmt(r.power), fmt(r.connectivity),
+                     fmt(r.equal_test_auroc), fmt(r.auroc)] for r in data["fusion"].itertuples()])
+        + "\n\n详见 `summary/fusion_metrics.csv` 和 `predictions/test_fusion.csv`。\n")
     sections.append("## 7. 逐折稳定性与选择稳定性\n")
     for family in FAMILIES:
         result = results[family]

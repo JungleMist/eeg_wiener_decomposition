@@ -411,6 +411,31 @@ def test_analysis_reports_each_line_separately(analysis):
     assert len(table) == 10
 
 
+def test_supplementary_fusion_freezes_oof_weights_and_thresholds(analysis, monkeypatch):
+    monkeypatch.setattr(analysis, "N_BOOT", 50)
+    results = {}
+    for family, strong in (("power", True), ("connectivity", False)):
+        results[family] = dict(
+            dev_ids=list(range(10)), dev_labels=np.tile([0, 1], 5),
+            test_ids=[10, 11, 12, 13], labels=np.array([0, 1, 0, 1]),
+            dev_probabilities={m: np.tile([.2, .8] if strong == (m == 'ecmad') else [.5, .5], 5)
+                               for m in analysis.METHODS},
+            probabilities={m: np.tile([.8, .2] if strong else [.2, .8], 2) for m in analysis.METHODS},
+        )
+    metrics, pred = analysis.analyse_fusion(results)
+    assert metrics.set_index("method").loc["ecmad", "power"] == 1
+    assert metrics.set_index("method").loc["raw", "connectivity"] == 1
+    np.testing.assert_array_equal(pred.ecmad, results["power"]["probabilities"]["ecmad"])
+    for line in results.values():
+        line["labels"] = 1 - line["labels"]
+    changed, _ = analysis.analyse_fusion(results)
+    assert metrics[["power", "connectivity", "threshold"]].equals(
+        changed[["power", "connectivity", "threshold"]])
+    results["power"]["dev_ids"].reverse()
+    with pytest.raises(ValueError, match="dev_ids"):
+        analysis.analyse_fusion(results)
+
+
 def test_analysis_rejects_a_wrong_search_space(analysis):
     rng = np.random.default_rng(6)
     frame, candidates = _predictions(rng, n_dev=30, n_test=10)

@@ -28,6 +28,8 @@ def _final_metrics(out):
     )
     return {
         "selected": selection["selected"],
+        "fusion": selection["fusion"],
+        "raw_fusion": selection.get("raw_fusion", selection["fusion"]),
         "n_subjects": evaluation["n_subjects"],
         "positives": evaluation["positives"],
         "metrics": scores,

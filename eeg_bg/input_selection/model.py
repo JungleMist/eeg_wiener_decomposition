@@ -16,6 +16,7 @@ from .fusion import (
     power_law_weights,
 )
 from .signals import bank, conditions, feature_names, recording_features
+from .statistics import participant_fusion_weights
 
 
 PARAMS = dict(objective='binary:logistic', n_estimators=300, max_depth=3, learning_rate=.05,
@@ -63,15 +64,17 @@ def threshold(labels, probability):
 
 
 def selection_weights(cfg, labels, oof, selected):
-    """Frozen fusion weights for the legacy participant-level selector.
-
-    The default remains equal weighting so historical ds003478 runs reproduce
-    exactly.  A ``selection.fusion`` block opts into hard or power-law fusion.
-    """
+    """Freeze weights on development participants. Old configs omit fusion."""
     spec = cfg['selection'].get('fusion') or {}
     strategy = str(spec.get('strategy', 'equal'))
     if strategy == 'equal':
         return equal_weights()
+    if strategy == 'gated_power_law':
+        return participant_fusion_weights(
+            labels, oof['power', selected['power']], oof['connectivity', selected['connectivity']],
+            tau=float(spec.get('tau', 0.1)), gamma=float(spec.get('gamma', 2.0)),
+            n_boot=int(cfg['selection'].get('bootstrap_samples', 2000)),
+        )
     auc_power = roc_auc_score(labels, oof['power', selected['power']])
     auc_connectivity = roc_auc_score(
         labels, oof['connectivity', selected['connectivity']]
@@ -85,7 +88,7 @@ def selection_weights(cfg, labels, oof, selected):
             float(spec.get('tau', 0.1)),
             float(spec.get('gamma', 2.0)),
         )
-    raise ValueError(f'Unsupported legacy fusion strategy: {strategy}')
+    raise ValueError(f'Unsupported fusion strategy: {strategy}')
 
 
 def select(cfg, records, out, run_id):
@@ -118,10 +121,13 @@ def select(cfg, records, out, run_id):
         gaps[family] = ranked[0]-ranked[1]
         print(f'{family}: {selected[family]} (three-fold AUROC {scores[selected[family]]:.4f})', flush=True)
     weights = selection_weights(cfg, subjects.label, all_oof, selected)
+    raw = {f: 'raw' for f in FAMILIES}
+    raw_weights = (selection_weights(cfg, subjects.label, all_oof, raw)
+                   if weights.strategy == 'gated_power_law' and selected != raw else weights)
     thresholds = {}
     for name, mapping, vote in (
         ('auto', selected, weights),
-        ('raw', {f: 'raw' for f in FAMILIES}, weights),
+        ('raw', raw, raw_weights),
     ):
         prediction = fuse_predictions(
             all_oof['power', mapping['power']].to_numpy(),
@@ -135,7 +141,8 @@ def select(cfg, records, out, run_id):
     write_csv(out/'development_oof.csv', output.reset_index())
     write_csv(out/'leaderboard.csv', pd.DataFrame(leaderboard).sort_values(['family','mean_auroc'], ascending=[True,False]))
     write_json(out/'selection.json', dict(run_id=run_id, selected=selected, thresholds=thresholds,
-                                         fusion=weights.as_dict(), top_two_gap=gaps,
+                                         fusion=weights.as_dict(), raw_fusion=raw_weights.as_dict(),
+                                         top_two_gap=gaps,
                                          candidate_fits=len(models)*3))
 
 
@@ -161,6 +168,15 @@ def fit(cfg, records, out, run_id):
         joblib.dump(bundle, f)
 
 
+def _frozen_vote(bundle, name='auto'):
+    if name == 'raw' and 'raw_fusion' in bundle:
+        return bundle['raw_fusion']
+    if bundle.get('fusion'):
+        return bundle['fusion']
+    power, connectivity = bundle.get('vote_weights', [.5, .5])
+    return dict(power=power, connectivity=connectivity)
+
+
 def predict_records(bundle, paths):
     """All supplied paths belong to one subject. No labels or training data required."""
     requests = requests_for(bundle['selected'].items())
@@ -175,8 +191,8 @@ def predict_records(bundle, paths):
     if not probs['power']:
         raise ValueError('No accepted EEG windows')
     result = {f:float(np.mean(p)) for f,p in probs.items()}
-    vote = bundle.get('vote_weights', [.5, .5])
-    result['probability'] = float(vote[0]*result['power'] + vote[1]*result['connectivity'])
+    result['probability'] = float(fuse_predictions(
+        result['power'], result['connectivity'], _frozen_vote(bundle)))
     result['threshold'] = bundle['thresholds']['auto']
     result['prediction'] = int(result['probability'] >= result['threshold'])
     return result
@@ -214,9 +230,9 @@ def evaluate(cfg, records, out, run_id, workers, smoke):
             pred = bundle['models'][f,k].predict_proba(matrices[f,k])[:,1].astype(float)
             df[f'{name}_{f}'] = aggregate(rows,pred)
     metrics = {}
-    vote = bundle.get('vote_weights', [.5, .5])
     for name in ('auto','raw'):
-        df[name] = vote[0]*df[name+'_power'] + vote[1]*df[name+'_connectivity']
+        df[name] = fuse_predictions(df[name+'_power'], df[name+'_connectivity'],
+                                    _frozen_vote(bundle, name))
         df[name+'_prediction'] = (df[name] >= bundle['thresholds'][name]).astype(int)
         metrics[name] = summary(df.label, df[name], bundle['thresholds'][name])
     delta = metrics['auto']['auroc']-metrics['raw']['auroc']
@@ -228,10 +244,12 @@ def evaluate(cfg, records, out, run_id, workers, smoke):
     write_json(out/'holdout_metrics.json', dict(metrics=metrics, paired_delta=delta, ci95=intervals,
                single_auroc=single, n_subjects=len(df), positives=int(df.label.sum()),
                prevalence=float(df.label.mean()), bootstrap_samples=2000))
+    vote = _frozen_vote(bundle)
     report = ['# ECMAD–XGBoost 独立留出评估', '',
               '运行类型：开发集子集工程验证。' if smoke else '运行类型：固定历史基准复测。',
               '', f"阳性定义：{bundle['positive_label']}。测试 {len(df)} 人，阳性 {int(df.label.sum())} 人。",
               f"功率选择 {bundle['selected']['power']}，连接性选择 {bundle['selected']['connectivity']}。",
+              f"开发集冻结的功率权重为 {vote['power']:.4f}，连接性权重为 {vote['connectivity']:.4f}。",
               '', '| 模型 | AUROC [95% CI] | AP | 平衡准确率 | 灵敏度 | 特异度 | F1 | TN/FP/FN/TP |',
               '|---|---|---|---|---|---|---|---|']
     for name,m in metrics.items():

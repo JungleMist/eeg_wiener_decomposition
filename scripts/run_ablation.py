@@ -31,6 +31,7 @@ METHOD_NAMES = {
     "M7": "Independent Search + OOF Search",
     "M8": "Independent Search + Regularized OOF",
     "M9": "Top-K Joint Search + Regularized OOF",
+    "M10": "Independent Search + Gated Power Law",
 }
 
 

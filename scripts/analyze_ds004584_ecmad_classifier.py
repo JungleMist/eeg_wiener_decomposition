@@ -3,9 +3,8 @@
 
 Reads the fold predictions written by ``run_ds004584_ecmad_classifier.py`` and
 writes per-line metric tables, bootstrap intervals, paired tests, fold
-stability, selection stability and confound checks.  The ``power`` and
-``connectivity`` lines are analysed separately and are never fused, averaged
-or concatenated.  No model is retrained.
+stability, selection stability and confound checks. A separate probability
+fusion table uses weights frozen on development subjects. No model is retrained.
 
 Usage
 -----
@@ -26,7 +25,9 @@ from sklearn.metrics import (average_precision_score, brier_score_loss,
                              cohen_kappa_score, confusion_matrix, f1_score,
                              matthews_corrcoef, precision_score, roc_auc_score)
 
+from eeg_bg.input_selection.fusion import fuse_predictions
 from eeg_bg.input_selection.model import threshold
+from eeg_bg.input_selection.statistics import participant_fusion_weights
 
 ROOT = Path(__file__).resolve().parents[1]
 FAMILIES = ("power", "connectivity")
@@ -433,6 +434,31 @@ def long_metrics(results, n_features):
     return pd.DataFrame(rows)
 
 
+def analyse_fusion(results):
+    """Keep the original line tables intact and pair each method by subject."""
+    power, connectivity = results["power"], results["connectivity"]
+    for key in ("dev_ids", "dev_labels", "test_ids", "labels"):
+        if not np.array_equal(power[key], connectivity[key]):
+            raise ValueError(f"Power and connectivity differ in {key}")
+    if set(power["dev_ids"]) & set(power["test_ids"]):
+        raise ValueError("Development and test subjects overlap")
+    rows = []
+    predictions = pd.DataFrame({"participant_id": power["test_ids"], "label": power["labels"]})
+    for method in METHODS:
+        dev = [results[f]["dev_probabilities"][method] for f in FAMILIES]
+        vote = participant_fusion_weights(power["dev_labels"], *dev, n_boot=N_BOOT, seed=SEED)
+        cut = threshold(power["dev_labels"], fuse_predictions(*dev, vote))
+        test = [results[f]["probabilities"][method] for f in FAMILIES]
+        fused = fuse_predictions(*test, vote)
+        predictions[method] = fused
+        rows.append({
+            "method": method, **vote.as_dict(),
+            "equal_test_auroc": roc_auc_score(power["labels"], np.mean(test, axis=0)),
+            **binary_metrics(power["labels"], fused, cut),
+        })
+    return pd.DataFrame(rows), predictions
+
+
 def analyse_run(output: Path, prefix: str = ""):
     """Analyse one set of fold predictions (main or sensitivity)."""
     folder = output / "predictions" / prefix
@@ -596,9 +622,12 @@ def run_analysis(output: Path, prefix: str = "") -> dict:
     ``xgb_library_default``); those are returned without the cohort tables.
     """
     results, table = analyse_run(output, prefix)
+    fusion, predictions = analyse_fusion(results)
+    fusion.to_csv(output / "summary" / prefix / "fusion_metrics.csv", index=False)
+    predictions.to_csv(output / "predictions" / prefix / "test_fusion.csv", index=False)
     if prefix:
         table.to_csv(output / "summary" / prefix / "metrics_by_line.csv", index=False)
-        return {"results": results, "metrics": table}
+        return {"results": results, "metrics": table, "fusion": fusion}
     summary = output / "summary"
     analysis = output / "analysis"
     analysis.mkdir(parents=True, exist_ok=True)
@@ -656,7 +685,7 @@ def run_analysis(output: Path, prefix: str = "") -> dict:
             records[["participant_id", "GROUP", "AGE", "male"]],
             on="participant_id", how="left", validate="one_to_one")
         merged_status.to_csv(analysis / "prepare_status_by_group.csv", index=False)
-    return {"results": results, "metrics": table, "cohort": cohort,
+    return {"results": results, "metrics": table, "fusion": fusion, "cohort": cohort,
             "balance": balance, "fold_split": fold_split, "excluded": excluded,
             "status": merged_status}
 

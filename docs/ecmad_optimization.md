@@ -9,14 +9,14 @@
 eeg_bg/input_selection/
 ├── flanker.py       数据集适配、7 phase × 2 branch 特征缓存、受试者级划分
 ├── selection.py     独立 / 共享 phase+branch 搜索、折内胜率、phase 曲线
-├── fusion.py        equal / hard / power_law / confidence / OOF / 正则化融合
+├── fusion.py        等权、硬选择、幂函数、显著性门控、置信度、OOF 与正则化融合
 ├── statistics.py    受试者级配对 Bootstrap、Holm 校正、权重分布
 ├── joint_search.py  Top-K 联合候选与融合权重搜索
 └── evaluation.py    XGBoost 折内拟合、OOF、阈值、指标、校准与绘图
 ```
 
-`eeg_bg/ecmad_classifier.py` 与 `input_selection/{dataset,signals,regions,model}.py`
-保持原有 ds003478 连续 EEGo 流程，作为历史基线，不被新框架改写。
+连续 EEG 的[通用分类器](ecmad_input_selection.md)和 Flankers 共用概率融合函数，
+各自保留原有的标签单位、候选搜索和划分方式。
 
 ## 数据与特征
 
@@ -59,13 +59,23 @@ ECMAD 参数、phase 列表与特征参数；指纹变化时拒绝复用旧缓�
 ```yaml
 selection:
   fusion:
-    strategy: power_law        # equal|hard|power_law|confidence_power_law|oof_search|regularized_oof
+    strategy: gated_power_law
     tau: 0.1                   # 弱管线权重降到 0 的 AUROC 差阈值
     gamma: 2.0                 # 非线性幂指数
     effect_threshold: 0.01     # 置信度融合的最小实际效应量
     regularization: 0.05       # 正则化 OOF 的先验强度
     grid_size: 101             # 权重网格
 ```
+
+Phase 2 默认使用 `gated_power_law`。令 d 为两管线开发集各折平均 AUROC 的绝对差。
+两管线持平时等权。d ≥ τ 或受试者配对 bootstrap 的差值 95% 区间排除零且方向一致时，
+仅使用较高 AUROC 的管线。其他情况下弱管线权重为 `0.5 × (1 − (d / τ)^γ)`，γ > 1。
+区间只用于开发集决策，未校正候选选择偏差。
+
+`power_law` 仅按差值加权。幂函数现已改为先慢后快，使用同一函数的
+`confidence_power_law` 和 `regularized_oof` 先验也受影响。重跑时应使用新输出目录。
+其余策略包括 `equal`、`hard`、`oof_search`。Phase 6 新增 M10 检验门控规则，
+原有 M9 对 M3 的主比较保持不变。
 
 ## 运行
 
@@ -124,13 +134,13 @@ python scripts/run_cross_dataset.py
 
 ## 冻结模型推理
 
-Phase 5/6 产出的模型包包含选中管线、冻结模型、融合权重和阈值，可在没有标签、
-划分文件或开发集 OOF 的情况下对单条记录推理：
+Phase 2 的 `model.joblib` 保存所选策略的模型和冻结权重，Phase 5 的
+`joint_model.joblib` 对应独立的联合搜索实验。以下命令使用 Phase 2 模型。
 
 ```bash
 conda run --no-capture-output -n eeg_pipeline python \
   scripts/run_ecmad_input_selection.py predict \
-  --bundle results/erpcore_flanker_adaptive/phase6/final_model.joblib \
+  --bundle results/erpcore_flanker_adaptive/phase2/model.joblib \
   --recording ~/Data/ERP_CORE/sub-002/eeg/sub-002_task-ERN_eeg.set
 ```
 
