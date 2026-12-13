@@ -1,7 +1,7 @@
 # AGENTS.md
 
 This file provides guidance to ZCode / Claude Code agents working with this repository.
-Last updated: 2026-11-29.
+Last updated: 2026-12-13.
 
 ## Project identity and research scope
 
@@ -126,6 +126,12 @@ conda run -n eeg_pipeline python scripts/30_analyze_tdbrain_ec_coherent_psd.py [
 
 # ERP-CORE counterpart of the fixed 8-cell Wiener phase/coherence experiment
 bash scripts/run_erp_core_wiener_phase_grid.sh [--data-dir PATH] [--fif PATH]
+
+# ds004584 PD-vs-Control ECMAD classifier with Raw/ICA/MWF/xDAWN baselines, separate power and
+# connectivity lines (auto = 60 channels, main; std18 = layout sensitivity; --smoke = 24-subject check)
+conda run -n eeg_pipeline python scripts/run_ds004584_ecmad_classifier.py [--data-root PATH] [--layout auto|std18] [--stage check|prepare|train|report|all] [--workers N] [--train-threads N] [--smoke] [--no-sensitivity]
+# Rebuild only the statistics, figures and report.md of a finished run
+conda run -n eeg_pipeline python scripts/build_ds004584_ecmad_report.py --output results/ds004584_ecmad_classifier
 ```
 
 Scripts 01–07 support TUEP and TUAB. Use `configs/default.yaml` for TUEP and `configs/tuab.yaml` for TUAB. Script 08 is explicitly **TUEP-only** and fails fast when `dataset.active: tuab`; it has no dependency on script 06 for supported TUEP runs.
@@ -457,6 +463,135 @@ locked holdout is used only for final evaluation. Outputs are written under
 requested groups (2 treatment + 4 controls + 1 Raw baseline), and
 `--recompute-features` rebuilds from EDFs instead of using the existing cache.
 
+### ds004584 ECMAD classifier with four baselines (`results/ds004584_ecmad_classifier`)
+
+`scripts/run_ds004584_ecmad_classifier.py` applies the ECMAD classifier to
+OpenNeuro ds004584 (Parkinson's disease vs Control, eyes-open rest; 149
+subjects, 100 PD / 49 Control; 500 Hz; 60 EEG channels common to every
+recording, the Pz reference is not recorded). It compares ECMAD with Raw,
+conventional ICA, conventional MWF and xDAWN fitted inside the ECMAD channel
+groups, using the same `raw/ica/mwf/xdawn` plus phase/branch candidate
+protocol as `run_{tuab,tuep,tdbrain}_ecmad_classifier.py`.
+
+- Stages: `--stage {check,prepare,train,report,all}`. `--layout auto` (main
+  analysis) uses the 60 common channels with `regional_channel_groups`
+  (sizes 16/22/21/19) and writes `results/ds004584_ecmad_classifier`;
+  `--layout std18` (sensitivity) uses the TUAB/TUEP 19-channel layout without
+  the missing Pz and four fixed groups, writing `..._std18`. `--smoke` runs 24
+  subjects with 50 trees into `*_smoke` directories, which are pipeline checks
+  and must not be quoted as results.
+- The search space is `ecmad_{phase}_{specific|coherent}` only (7 phase gates
+  × 2 branches); raw and combo are never searched. Power (per-channel relative
+  and log band power) and connectivity (homotopic coherence and PLV) are two
+  independent lines, each selecting its own candidate; they are reported
+  separately and are never concatenated or fused.
+- Preprocessing: layout average reference, 0.5–40 Hz, 125 Hz, non-overlapping
+  4 s feature windows and a Raw-derived ±200 µV mask shared by every method
+  (at least 5 windows). The 20 s/200 µV rule of the TUAB/TUEP classifiers
+  would exclude 33 of the 149 subjects (60-channel layout; 26 with std18),
+  whereas the 4 s rule excludes 4; the per-subject counts for both rules are
+  in `analysis/window_rule_qc.csv`. ECMAD and MWF filters are
+  still estimated on 20 s Hann-weighted overlap-add windows and reproduce
+  `eeg_bg.preprocessing.continuous.wiener_continuous_raw` bit for bit.
+- XGBoost uses the classifier `PARAMS` (300 trees, depth 3, learning rate
+  0.05) without tuning; a second pass with the XGBoost library defaults is
+  stored under `predictions/xgb_library_default/` and
+  `summary/xgb_library_default/`. Split: subject-level stratified 20% locked
+  test set plus 5 stratified development folds (seed 42), PD = 1.
+- **ICA is fitted on the kept windows with `n_channels − 1` components.**
+  The layout average reference makes the data rank-deficient; a full-rank
+  FastICA gave mixing matrices with condition numbers above 1e13. Fitting on
+  the whole recording let one burst in a single recording (up to 168 mV)
+  dominate the covariance, so the cleaned windows came back with 200× the Raw
+  power; fitting on the artifact-free windows, as scripts 01–07 do with the
+  rejected epochs, removed the failure and left ordinary recordings nearly
+  unchanged. Iteration counts and convergence (`ica_iterations`,
+  `ica_converged`) are cached: with 59 components FastICA usually reaches the
+  1000-iteration cap, but the capped solution matched the converged one on the
+  recordings that were checked. Cache key v4. v2 and v3 caches were written
+  with a 5–20 Hz protected band and a filter-magnitude cap of 50, so their
+  Wiener banks are stale; the next `prepare` run rebuilds them from scratch
+  and there is no in-place upgrade any more.
+- xDAWN's signal covariance and class prototypes weight every training
+  subject equally, whatever the number of clean windows they contribute.
+- With 60 channels the automatic groups have more references (up to 21) than
+  the nine independent CSD segments of a 20 s window, so ECMAD cancels most
+  of a target's power; the report states this and the `removed_frac_*`
+  shares in `prepare_status.csv` quantify it.
+- Outputs: `run_config.json`, `splits.csv`, `recordings.csv`,
+  `prepare_status.csv`, `prepare_failures.csv`, `features/` (per-subject
+  `bank/family` matrices), `epochs/`, `predictions/`, `summary/`
+  (`metrics_by_line.csv`, `metrics_summary.csv`,
+  `all_runs_metrics_by_line.csv` with both layouts and both XGBoost
+  parameter sets, `development_candidates_by_line.csv`,
+  `paired_contrasts_by_line.csv`, `fold_*_by_line.csv`,
+  `selection_stability_by_line.csv`), `analysis/`
+  (bootstrap CIs, DeLong, McNemar, Wilcoxon, Friedman, calibration, cohort,
+  confound, QC tables and `montage_inventory.json`), `figures/` and
+  `report.md`.
+- `scripts/analyze_ds004584_ecmad_classifier.py` recomputes every table from
+  the prediction files. `scripts/build_ds004584_ecmad_report.py` regenerates
+  figures and `report.md` without retraining and folds in the XGBoost-default
+  pass (section 9.1) and the sibling layout (section 9.2) when present. The
+  interpretation text is generated from the tables and reports ties as ties;
+  rerun the scripts rather than editing numbers in the report by hand.
+- Covered by `tests/test_scripts/test_ds004584_ecmad_classifier.py`
+  (bit-identity with the library, layouts, search space, separate lines,
+  artifact mask, splits, XGBoost parameters, subject-equal xDAWN, ICA rank,
+  the rebuild of caches from earlier settings, the no-protected-band and
+  no-cap policy, analysis and report contracts).
+- Local results (2026-12-12, 145 of 149 subjects, development 116 / locked
+  test 29): no AUROC contrast between ECMAD and the four baselines is
+  significant after Holm correction in either layout. Power line test AUROC
+  0.73–0.88 (60 channels: Raw 0.879, ICA 0.879, xDAWN 0.837, ECMAD 0.853,
+  MWF 0.732); connectivity line 0.45–0.67, close to chance on the locked
+  test set. The XGBoost library-default pass and the other layout select
+  different phase gates. Treat these as a null comparison on a small
+  single split, not as evidence that ECMAD denoises better or worse.
+  **These numbers predate cache key v4**: ECMAD was run with the 5–20 Hz
+  protected band and the cap of 50. They do not describe the current
+  configuration and must be regenerated before they are quoted.
+
+### ECMAD classifier gate policy
+
+The ECMAD classifier entry points — `scripts/run_{tuep,tuab,tdbrain,ds004584,erpcore_flanker}_ecmad_classifier.py`
+and the `eeg_bg/ecmad_classifier.py` input-selection path — use no protected
+band, no coherent power gate and no filter-magnitude cap, for ECMAD and for
+the MWF baseline alike: `wiener.protected_band_hz: null`,
+`wiener.coherent_gate_enabled: false`,
+`wiener.filter_magnitude_threshold: null`. Candidates are admitted by
+`coherence_threshold` (0.15) and the phase gate alone (decided 2026-12-13).
+Do not reintroduce these settings in a classifier;
+`tests/test_scripts/test_ecmad_classifier_gates.py` and the ds004584
+contract tests fail if one appears.
+
+- The five `run_*` scripts set the values in code (there is no CLI flag).
+  The input-selection path reads them from
+  `configs/ds003478_input_selection.yaml`, which
+  `manifest_input_selection.yaml` and `ds003478_classifier.yaml` extend.
+- The TUEP, TUAB, TDbrain and ds004584 feature caches do not hash the Wiener
+  settings, so the settings changed together with the cache key:
+  `tuep-ecmad-classifier-v2`, `tuab-ecmad-classifier-v4`,
+  `tdbrain-ecmad-classifier-v2`, `ds004584-ecmad-classifier-v4-{layout}`. A
+  cache with an earlier key is rebuilt by `prepare`. The ERP-CORE Flankers
+  runner hashes `cfg["wiener"]` into its per-subject fingerprint and
+  invalidates itself.
+- In the TUEP and TUAB runners `--stage refresh` recomputes both Wiener-based
+  banks (MWF and ECMAD) from the cached raw epochs and stamps the current
+  key. Raw, ICA and xDAWN do not depend on these settings.
+- The TDbrain ECMAD components are read from the precomputed `g0.02…g3.1`
+  EDFs and are not recomputed by the classifier; there only the MWF baseline
+  follows the policy in code.
+- Every classifier result directory recorded before 2026-12-13
+  (`results/{tuep,tuab,tdbrain_ec,ds004584,erpcore_flanker}_ecmad_classifier`,
+  the ds004584 `_std18` sibling and the `_smoke` directories) was produced
+  with the protected band and the cap.
+- Other ECMAD paths keep their own settings and are not covered by this
+  policy: `configs/default.yaml` and scripts 01–07 (protected band 5–20 Hz
+  and power gate both on), script 25 auto-ECMAD
+  (`configs/erp_core_auto_ecmad_eegnet.yaml`) and
+  `scripts/run_ecmad_input_selection.py` (`configs/adaptive_fusion.yaml`).
+
 ### Cache invalidation dependencies
 
 The pipeline is branched rather than a single linear tier chain:
@@ -591,6 +726,7 @@ Channels absent from every group (`F3, F4, C3, C4, P3, P4, Fz, Cz, Pz` in the de
 - PSD estimated with **boxcar window** so that when `nperseg == n_times` the filter can be applied exactly via rfft without windowing mismatch.
 - When `nperseg < n_times`, filter coefficients are linearly interpolated to the full rfft grid; `specific + coherent == raw` is guaranteed by construction regardless.
 - A target-level coherence gate uses the maximum target-to-reference coherence in the group over the target band; individual target candidates below `coherence_threshold` (default 0.15) are skipped.
+- `wiener.filter_magnitude_threshold` caps max |h(f)|; a target candidate whose regularised filter exceeds it is skipped as unstable. `null` disables the cap (no candidate is skipped) and an absent key means the default of 50.0 (`filter_magnitude_threshold_from_config`). The ECMAD classifiers set it to `null`.
 - `nperseg` in `wiener:` is for filter estimation (currently 500 samples, 0.25 Hz bins). V1 derives its own 250-sample window from `freq_resolution_hz=0.5`; SciPy's default 50% overlap provides multiple estimates per 2500-sample epoch and avoids trivial single-window coherence.
 
 ### Feature vector layout

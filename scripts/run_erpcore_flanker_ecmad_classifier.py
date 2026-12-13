@@ -14,7 +14,9 @@ Protocol
 * ECMAD classifier: XGBoost on features extracted from the phase-gated
   channel-group Wiener specific/coherent components.  Phase gates are 0.02,
   0.05, 0.1 and 1.0 rad; the specific/coherent/combo candidate is selected by
-  pooled out-of-fold validation AUROC.
+  pooled out-of-fold validation AUROC.  No protected band, coherent power gate
+  or filter-magnitude cap is applied; candidates are admitted by the
+  coherence threshold alone.
 * Baselines: Raw, conventional ICA (FastICA, remove components with
   |r| > 0.5 against the FP1/FP2 proxy), conventional MWF (all EEG channels as
   one frequency-mode Wiener group), and xDAWN fitted per ECMAD channel group
@@ -218,8 +220,8 @@ def experiment_config() -> dict:
         freq_band=list(FEATURE_BAND),
         coherence_threshold=0.15,
         coherent_gate_enabled=False,
-        protected_band_hz=[5.0, 20.0],
-        filter_magnitude_threshold=50.0,
+        protected_band_hz=None,
+        filter_magnitude_threshold=None,
         overlap_policy="coherence_weighted",
     )
     cfg["ica"].update(

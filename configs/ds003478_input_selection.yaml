@@ -5,6 +5,7 @@ wiener:
   mode: phasegated
   coherent_gate_enabled: false
   protected_band_hz: null
+  filter_magnitude_threshold: null
 selection:
   adapter: ds003478
   historical_records: results/ds003478_coherent_psd_share/recordings.csv

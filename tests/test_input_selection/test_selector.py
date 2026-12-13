@@ -12,7 +12,7 @@ from eeg_bg.features.connectivity import connectivity_features_for_layout
 from eeg_bg.preprocessing.continuous import wiener_continuous_raw
 from eeg_bg.input_selection.dataset import ROOT, inventory, prepare
 from eeg_bg.input_selection.signals import (accepted_epochs, bank, block_windows, coherent_epochs,
-                                             conditions, extract_features)
+                                             conditions, extract_features, reconstruct)
 from eeg_bg.input_selection.model import FAMILIES, evaluate, fit, predict_records, select
 
 
@@ -105,3 +105,13 @@ def test_missing_channels_and_discontinuous_windows():
     assert np.isnan(features['connectivity'][:, 10:]).all()
     assert np.isfinite(features['connectivity'][:, :10]).all()
     assert np.isnan(features['power'][:, 20:]).all()
+
+
+def test_reconstruct_without_magnitude_limit_keeps_large_gain_candidates():
+    n = 2500
+    spectra = np.ones((1, n // 2 + 1))
+    large = (0, 1.0, np.full((1, 251), 100.0), np.zeros((1, 251)), spectra)
+    shape = (1, n)
+    assert np.count_nonzero(reconstruct([large], shape, 1.0, None)) > 0
+    assert not np.any(reconstruct([large], shape, 1.0, 50.0))
+    assert np.count_nonzero(reconstruct([large], shape, 1.0, 100.0)) > 0

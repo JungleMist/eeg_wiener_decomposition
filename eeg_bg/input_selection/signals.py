@@ -120,11 +120,12 @@ def interpolation(n_in, n_out):
 
 
 def reconstruct(candidates, shape, phase, magnitude_limit):
+    """Overlap-add coherent estimate; ``magnitude_limit=None`` imposes no cap."""
     coherent = np.zeros(shape)
     weights = np.zeros(shape[0])
     for target, score, coeff, angles, spectra in candidates:
         h = coeff * (angles <= phase)
-        if np.max(abs(h)) > magnitude_limit:
+        if magnitude_limit is not None and np.max(abs(h)) > magnitude_limit:
             continue
         lo, hi, fraction = interpolation(h.shape[-1], spectra.shape[-1])
         response = h[:, lo] + fraction * (h[:, hi] - h[:, lo])
@@ -160,7 +161,7 @@ def coherent_epochs(blocks, length, phase, cfg):
         denominator = np.zeros(shape[-1])
         for start, candidates in tiles:
             coherent = reconstruct(candidates, (shape[0], length), phase,
-                                   cfg['wiener']['filter_magnitude_threshold'])
+                                   cfg['wiener'].get('filter_magnitude_threshold', 50.0))
             numerator[:, start:start+length] += coherent * taper
             denominator[start:start+length] += taper
         mid = numerator[:, hop:-hop] / denominator[hop:-hop]

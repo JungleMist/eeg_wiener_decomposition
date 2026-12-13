@@ -230,6 +230,30 @@ def protected_band_from_config(
     return low_hz, high_hz
 
 
+def filter_magnitude_threshold_from_config(cfg: dict) -> float | None:
+    """Return the optional cap on the maximum Wiener filter magnitude.
+
+    ``wiener.filter_magnitude_threshold`` is the largest allowed max |h(f)|.
+    ``null`` disables the cap so no candidate is skipped as unstable; an
+    absent key keeps the project default of 50.0.
+    """
+    value = cfg["wiener"].get("filter_magnitude_threshold", 50.0)
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(
+            "wiener.filter_magnitude_threshold must be null or a finite "
+            "positive number"
+        )
+    threshold = float(value)
+    if not np.isfinite(threshold) or threshold <= 0.0:
+        raise ValueError(
+            "wiener.filter_magnitude_threshold must be null or a finite "
+            "positive number"
+        )
+    return threshold
+
+
 def coherent_gate_from_config(cfg: dict) -> tuple[bool, float]:
     """Return and validate the group-level coherent power-gate settings."""
     wiener = cfg["wiener"]
@@ -352,7 +376,7 @@ def decompose_epoch_with_fusion(
     sfreq = float(cfg["preprocessing"]["target_sfreq"])
     nperseg = cfg["wiener"]["nperseg"]
     coh_threshold = cfg["wiener"]["coherence_threshold"]
-    mag_threshold = float(cfg["wiener"].get("filter_magnitude_threshold", 50.0))
+    mag_threshold = filter_magnitude_threshold_from_config(cfg)
     overlap_policy = cfg["wiener"].get("overlap_policy", "coherence_weighted")
     channel_groups = cfg["channels"]["channel_groups"]
     freq_band = cfg["wiener"]["freq_band"]
@@ -485,7 +509,8 @@ def decompose_epoch_with_fusion(
             max_abs_h = float(np.max(np.abs(h))) if h.size else 0.0
             pass_frac = float(diagnostics.get("pass_fraction", 1.0))
 
-            if h.size and max_abs_h > mag_threshold:
+            if (mag_threshold is not None and h.size
+                    and max_abs_h > mag_threshold):
                 _candidate_keys.append(f"{pair_key}::{ch}")
                 _candidate_status.append(CANDIDATE_UNSTABLE_FILTER)
                 _candidate_coherence.append(score)

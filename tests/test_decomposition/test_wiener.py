@@ -16,6 +16,7 @@ from eeg_bg.decomposition.wiener import (
     decompose_epoch,
     decompose_epoch_with_fusion,
     decompose_subject,
+    filter_magnitude_threshold_from_config,
 )
 from eeg_bg.decomposition.wiener_phasegated import (
     decompose_epoch as phasegated_decompose,
@@ -408,6 +409,51 @@ def test_unstable_filter_skips_only_that_target_candidate():
         result.raw,
         atol=1e-12,
     )
+
+
+def test_disabled_magnitude_threshold_keeps_the_unstable_candidate():
+    n_times = 1000
+    t = np.arange(n_times) / 125.0
+    epoch = np.vstack([
+        np.sin(2 * np.pi * 10.0 * t),
+        np.cos(2 * np.pi * 10.0 * t),
+    ]).astype(np.float64)
+    ch_names = ["A", "B"]
+    cfg = _fusion_cfg([["A", "B"]])
+    cfg["wiener"]["filter_magnitude_threshold"] = None
+
+    def candidate_fn(group_data, S, target_idx, freq_mask, n_times):
+        if target_idx == 1:
+            return np.array([[100.0]]), np.ones(n_times), {}
+        return np.array([[0.5]]), np.ones(n_times), {}
+
+    result = decompose_epoch_with_fusion(
+        epoch,
+        ch_names,
+        cfg,
+        candidate_fn=candidate_fn,
+    )
+
+    assert set(result.filters["A-B"]) == {"A", "B"}
+    np.testing.assert_array_equal(result.coherent, np.ones((2, n_times)))
+
+
+def test_magnitude_threshold_is_50_by_default_and_null_disables_it():
+    cfg = _fusion_cfg([["A", "B"]])
+    del cfg["wiener"]["filter_magnitude_threshold"]
+    assert filter_magnitude_threshold_from_config(cfg) == 50.0
+    cfg["wiener"]["filter_magnitude_threshold"] = 25
+    assert filter_magnitude_threshold_from_config(cfg) == 25.0
+    cfg["wiener"]["filter_magnitude_threshold"] = None
+    assert filter_magnitude_threshold_from_config(cfg) is None
+
+
+@pytest.mark.parametrize("threshold", [True, 0.0, -1.0, np.inf, np.nan])
+def test_invalid_magnitude_threshold_is_rejected(threshold):
+    cfg = _fusion_cfg([["A", "B"]])
+    cfg["wiener"]["filter_magnitude_threshold"] = threshold
+    with pytest.raises(ValueError, match="filter_magnitude_threshold"):
+        decompose_epoch(np.zeros((2, 1000)), ["A", "B"], cfg)
 
 
 def test_solve_failure_is_reported_and_only_skips_that_candidate():

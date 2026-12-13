@@ -264,7 +264,8 @@ wiener:
                                     #   this value are treated as unstable and
                                     #   skipped (passthrough).  Guards against
                                     #   near-singular cross-PSD matrices in
-                                    #   3-electrode chains.
+                                    #   3-electrode chains.  Set null to
+                                    #   disable (no candidate is skipped).
   phase_gate_threshold_rad: 0.050    # radians; zero-referenced hard gate for
                                     #   phasegated and zerophase modes. 0 keeps
                                     #   only strictly in-phase coherence; pi
