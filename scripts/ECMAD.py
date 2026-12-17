@@ -1,730 +1,599 @@
-#!/usr/bin/env python3
-"""Fixed-subject ds003478 ECMAD, EEGNet and XGBoost comparison."""
-from __future__ import annotations
+"""Run ECMAD decomposition on cached epochs or raw EEG files.
 
+Raw mode reads mainstream EEG formats (EDF/EDF+, BDF, FIF/FIF.GZ,
+BrainVision, EEGLAB) at their native sample rate — no filtering or
+resampling is applied. ``epoch_length_sec`` and ``wiener.nperseg_sec`` are
+both expressed in seconds in the config; per file, ``nperseg`` is derived as
+``nperseg_sec × sfreq`` so the config is independent of the input sample rate.
+
+批处理 (BATCH)
+--------------
+* ``--source-mode raw`` + ``--raw-dir <dir>``: 递归扫描目录下所有主流 EEG
+  文件（EDF/BDF/FIF/FIF.GZ/VHDR/SET），每个文件独立跑一遍。
+* ``--source-mode npz``: 从 ``<cache_dir>/epochs`` 扫描 epoch 缓存。
+* ``--source-mode other``: 直接处理已预处理后的 EEG 文件（读取方式同 raw），
+  输出写入 ``<cache_dir>/ECMAD_<mode>/`` 且**不建 sweep 子目录**，而是在原有
+  文件名后追加 ``_g<phase_gate>``（例如 ``sub-003.edf`` →
+  ``sub-003_g0.05_specific.edf``）。
+* ``-i <file>``: 单文件模式，跳过目录扫描（单文件路径也作为批处理的
+  1-file batch 看待，不受 sweep 限制）。
+
+参数自动化 (SWEEP)
+-------------------
+对单一/多个文件自动跑多组 ``phase_gate_threshold_rad``，每组参数输出到
+独立子目录 ``sweep_g0.05/`` 等，互不冲突；缓存指纹（fingerprint）按实
+际写入 cfg 生成，所以 sweeps 之间不会缓存命中。
+* ``--sweep``: 启用 sweep，参数取自 yaml ``sweep:`` 区；
+* ``--phase-gate VAL [VAL ...]``: CLI 覆盖 yaml 的 phase_gate 列表；
+* ``--sweep-tag NAME``: 自定义输出目录后缀（默认按 phase_gate 值自动命名）。
+"""
 import argparse
-from concurrent.futures import ProcessPoolExecutor
+import os
+import sys
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from copy import deepcopy
-import fcntl
-import hashlib
-import json
 from pathlib import Path
-
 import numpy as np
-import pandas as pd
-from sklearn.model_selection import train_test_split
-from threadpoolctl import threadpool_limits
+from tqdm import tqdm
+import mne
 
+# ---- 自动定位 eeg_bg 工程框架 ----
+_EEG_BG_CANDIDATES = [
+    Path(__file__).resolve().parent.parent,                                  # 项目根目录
+    Path(__file__).resolve().parent.parent.parent / "Scripts" / "ECMAD",     # ECMAD-ST/../Scripts/ECMAD
+    Path("H:\\EEG\\Scripts\\ECMAD"),                                         # 硬编码备选
+]
+for _candidate in _EEG_BG_CANDIDATES:
+    if _candidate.is_dir() and (_candidate / "eeg_bg" / "__init__.py").exists():
+        if str(_candidate) not in sys.path:
+            sys.path.insert(0, str(_candidate))
+        break
+
+# ---- 工程框架标准导入 ----
 from eeg_bg.config.settings import load_config
+from eeg_bg.io.cache import make_wiener_cache_fingerprint, copy_cache_metadata
 
-ROOT = Path(__file__).resolve().parents[1]
-BIDS_ALIASES = {"T3": "T7", "T4": "T8", "T5": "P7", "T6": "P8"}
-COMPONENTS = ("specific", "coherent", "specific_coherent")
+ECMAD_CACHE_SCHEMA_VERSION = 4  # v4: 跨 epoch 边界平滑（overlap-save + Hann 交叉淡化）
 
-
-def atomic_write(path, data):
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_bytes(data)
-    temp.replace(path)
-
-
-def phase_key(phase):
-    return f"phase_{phase:g}"
-
-
-def subject_manifest(data_root, settings):
-    subjects = pd.read_csv(data_root / "participants.tsv", sep="\t")
-    if subjects["participant_id"].duplicated().any():
-        raise ValueError("Duplicate participant IDs")
-    bdi = subjects["BDI"]
-    high = bdi.ge(settings["bdi_depressing_min"])
-    low = bdi.le(settings["bdi_healthy_max"])
-    if (high & low).any():
-        raise ValueError("The two BDI ranges must be disjoint")
-    subjects["label"] = pd.Series(pd.NA, index=subjects.index, dtype="Int64")
-    subjects.loc[high, "label"] = 1
-    subjects.loc[low, "label"] = 0
-    subjects["class_name"] = subjects["label"].map({1: "depressing", 0: "healthy"})
-    subjects["split"] = "excluded"
-    subjects["exclusion_reason"] = np.select(
-        [bdi.isna(), ~(high | low)], ["missing_BDI", "BDI_between_thresholds"], default="",
-    )
-    eligible = subjects.loc[high | low].sort_values("participant_id")
-    seed = settings["random_state"]
-    development, test = train_test_split(
-        eligible, stratify=eligible["label"], random_state=seed,
-        test_size=settings["test_fraction"],
-    )
-    train, val = train_test_split(
-        development, stratify=development["label"], random_state=seed,
-        test_size=settings["validation_fraction_within_development"],
-    )
-    for split, group in (("train", train), ("validation", val), ("test", test)):
-        subjects.loc[group.index, "split"] = split
-    return subjects
+# 主流 EEG 原始格式 → MNE 读取器（按文件名后缀匹配；.fif.gz 须在 .fif 之前判定）
+_RAW_READERS = {
+    ".fif.gz": "read_raw_fif",
+    ".edf":    "read_raw_edf",
+    ".bdf":    "read_raw_bdf",
+    ".fif":    "read_raw_fif",
+    ".vhdr":   "read_raw_brainvision",   # BrainVision 头文件（.eeg/.vmrk 为同目录兄弟文件）
+    ".set":    "read_raw_eeglab",         # EEGLAB（.fdt 为同目录兄弟文件）
+}
 
 
-def input_identity(path):
-    stat = path.stat()
-    return [str(path), stat.st_size, stat.st_mtime_ns]
+def _raw_suffix(file_path: Path) -> str | None:
+    """返回匹配到的原始 EEG 后缀（兼容复合后缀 .fif.gz）。"""
+    name = file_path.name.lower()
+    for suf in _RAW_READERS:
+        if name.endswith(suf):
+            return suf
+    return None
 
 
-def prepare_record(args):
-    import mne
-
-    from eeg_bg.preprocessing.continuous import wiener_continuous_raw
-
-    source, destination, cfg = args
-    if destination.exists():
-        with np.load(destination, allow_pickle=False) as cache:
-            return source.stem, len(cache["starts"])
-    prep = cfg["preprocessing"]
-    eeg = mne.io.read_raw_eeglab(source, preload=True, verbose="ERROR")
-    names = {name.upper(): name for name in eeg.ch_names}
-    channels = cfg["channels"]["standard_19"]
-    source_names = [names[BIDS_ALIASES.get(name.upper(), name.upper())] for name in channels]
-    raw = eeg.pick(source_names).reorder_channels(source_names)
-    raw.rename_channels(dict(zip(raw.ch_names, channels)))
-    raw.set_eeg_reference(ref_channels=channels, projection=False, verbose="ERROR")
-    raw.filter(*prep["bandpass"], method="iir", verbose="ERROR")
-    sfreq = prep["target_sfreq"]
-    raw.resample(sfreq, verbose="ERROR")
-    signal_uv = raw.get_data() * 1e6
-    if not np.isfinite(signal_uv).all():
-        raise ValueError(f"Nonfinite EEG in {source}")
-    size = round(sfreq * prep["epoch_length_sec"])
-    starts = np.arange(0, raw.n_times - size + 1, size)
-    windows = starts[:, None] + np.arange(size)
-    raw_epochs = signal_uv[:, windows].transpose(1, 0, 2)
-    keep = np.max(np.abs(raw_epochs), axis=(1, 2)) <= prep["artifact_threshold_uv"]
-    retained = starts[keep]
-    raw_epochs = raw_epochs[keep]
-    payload = {"starts": retained, "raw": raw_epochs.astype(np.float32)}
-    # FFT and overlap-add span the input block. Removing rejected windows
-    # before fitting prevents their transients from leaking into clean epochs.
-    breaks = np.flatnonzero(np.diff(retained) != size) + 1
-    blocks = []
-    for block in np.split(retained, breaks):
-        if len(block):
-            block_data = signal_uv[:, block[0]:block[-1] + size] * 1e-6
-            blocks.append(mne.io.RawArray(block_data, raw.info.copy(), verbose="ERROR"))
-    for phase in cfg["ds003478"]["phase_thresholds_rad"]:
-        phase_cfg = deepcopy(cfg)
-        phase_cfg["wiener"]["phase_gate_threshold_rad"] = phase
-        parts = []
-        for block in blocks:
-            specific, _ = wiener_continuous_raw(block, phase_cfg, subject_id=source.stem)
-            parts.append(specific.get_data().reshape(len(channels), -1, size).transpose(1, 0, 2))
-        specific_uv = np.concatenate(parts) * 1e6 if parts else np.empty_like(raw_epochs)
-        for condition, values in (("specific", specific_uv), ("coherent", raw_epochs - specific_uv)):
-            epochs = values.astype(np.float32)
-            if not np.isfinite(epochs).all():
-                raise ValueError(f"Nonfinite {condition} at {phase} rad in {source}")
-            payload[f"{phase_key(phase)}_{condition}"] = epochs
-    write_npz(destination, payload)
-    return source.stem, int(keep.sum())
+def _stem_without_raw_suffix(file_path: Path) -> str:
+    """返回剥离原始 EEG 后缀（含复合后缀 .fif.gz）后的主文件名。"""
+    suf = _raw_suffix(file_path)
+    if suf is not None:
+        return file_path.name[:-len(suf)]
+    return file_path.stem
 
 
-def prepare(data_root, output, cfg, workers):
-    subjects = subject_manifest(data_root, cfg["ds003478"])
-    sources = sorted(data_root.glob("sub-*/eeg/*_task-Rest_run-*_eeg.set"))
-    if {p.parents[1].name for p in sources} != set(subjects["participant_id"]):
-        raise ValueError("EEG recordings and participants.tsv disagree")
-    frozen = {
-        "config": cfg, "source_files": [
-            input_identity(file)
-            for source in sources for file in (source, source.with_suffix(".fdt"))
-        ],
-        "labels_sha256": hashlib.sha256((data_root / "participants.tsv").read_bytes()).hexdigest(),
-        "channel_aliases": BIDS_ALIASES, "reference": "average_of_selected_channels",
-        "window_policy": "overlap_add_within_contiguous_raw_accepted_epochs",
+def _load_raw_eeg(file_path: Path):
+    """读取原始 EEG 文件，保留 native 采样率（不做滤波/重采样）。
+
+    支持 EDF/EDF+、BDF、FIF/FIF.GZ、BrainVision (.vhdr)、EEGLAB (.set)。
+    """
+    suf = _raw_suffix(file_path)
+    if suf is None:
+        raise ValueError(f"Unsupported raw file format: {file_path.suffix}")
+    reader = getattr(mne.io, _RAW_READERS[suf])
+    return reader(file_path, preload=True, verbose=False)
+
+
+def _peek_raw_sfreq(file_path: Path) -> float:
+    """仅读取原始文件头获取 native 采样率（不加载整段数据）。"""
+    suf = _raw_suffix(file_path)
+    if suf is None:
+        raise ValueError(f"Unsupported raw file format: {file_path.suffix}")
+    reader = getattr(mne.io, _RAW_READERS[suf])
+    raw = reader(file_path, preload=False, verbose=False)
+    return float(raw.info["sfreq"])
+
+
+def _runtime_cfg(cfg: dict, sfreq: float) -> dict:
+    """注入按文件派生的运行时字段，返回 cfg 的深拷贝。
+
+    滤波/重采样已移除：``target_sfreq`` 设为文件 native 采样率，供 wiener
+    模块与缓存指纹沿用（二者仍从 cfg 读取该键）。``nperseg`` 由
+    ``wiener.nperseg_sec`` × sfreq 换算为样本数。
+    """
+    cfg = deepcopy(cfg)
+    cfg.setdefault("preprocessing", {})["target_sfreq"] = float(sfreq)
+    wiener = cfg.setdefault("wiener", {})
+    nperseg_sec = float(wiener.get("nperseg_sec", 4.0))
+    wiener["nperseg"] = max(1, int(round(nperseg_sec * sfreq)))
+    return cfg
+
+
+def _raw_to_epochs(raw, cfg):
+    """将 Raw 切片为固定长度 epoch，返回 (n_epochs, n_ch, n_times)。
+
+    若 cfg['preprocessing']['max_duration_sec'] 设为正数，仅处理该时长（秒）
+    的信号（从头截取），用于加速长时静息态数据的分解。
+    """
+    epoch_len = float(cfg["preprocessing"]["epoch_length_sec"])
+    sfreq = float(raw.info["sfreq"])
+    n_samples_epoch = int(epoch_len * sfreq)
+    if n_samples_epoch <= 0:
+        raise ValueError("epoch_length_sec × sfreq must yield > 0 samples")
+    data = raw.get_data()                       # (n_ch, n_total)
+    n_ch, n_total_samp = data.shape
+    max_dur = cfg.get("preprocessing", {}).get("max_duration_sec", None)
+    if max_dur is not None and float(max_dur) > 0:
+        max_samp = int(float(max_dur) * sfreq)
+        if max_samp < n_total_samp:
+            n_total_samp = max_samp
+            data = data[:, :n_total_samp]
+    epochs = []
+    start = 0
+    while start + n_samples_epoch <= n_total_samp:
+        epochs.append(data[:, start:start + n_samples_epoch])  # (n_ch, n_times)
+        start += n_samples_epoch
+    if not epochs:
+        return np.empty((0, n_ch, n_samples_epoch)), list(raw.ch_names)
+    return np.stack(epochs, axis=0), list(raw.ch_names)
+
+
+def _process_ECMAD_file(args):
+    """处理单个文件：缓存命中则跳过，否则做 Wiener 分解并导出。"""
+    file_path_str, cfg, epoch_root_str, out_root_str, mode, force, source_mode, name_tag = args
+    file_path = Path(file_path_str)
+    out_path = Path(out_root_str) / file_path.relative_to(Path(epoch_root_str))
+    base_stem = _stem_without_raw_suffix(out_path)
+    # other 模式：在原有文件名后追加 "_g<phase_gate>"，输出到 out_root（不建 sweep 子目录）
+    if source_mode == "other" and name_tag:
+        base_stem = f"{base_stem}_{name_tag}"
+
+    # ---- 按文件解析 native sfreq 并注入运行时 cfg ----
+    # 滤波/重采样已移除：sfreq 即原始文件 native 采样率；npz 缓存 epoch 可由
+    # n_times / epoch_length_sec 反推其创建时的 sfreq。
+    epochs = None
+    ch_names = None
+    subject_id = None
+    meta_data = None
+    if source_mode == "npz":
+        try:
+            with np.load(file_path, allow_pickle=True) as npz_data:
+                epochs = npz_data["epochs"]
+                ch_names = list(npz_data["ch_names"])
+                subject_id = str(npz_data["subject_id"])
+                meta_data = {k: npz_data[k] for k in npz_data.files if k != "epochs"}
+            n_times = int(epochs.shape[-1])
+            epoch_len_sec = float(cfg["preprocessing"]["epoch_length_sec"])
+            if epoch_len_sec <= 0:
+                raise ValueError("preprocessing.epoch_length_sec must be > 0")
+            sfreq = n_times / epoch_len_sec
+        except Exception as e:
+            return (file_path.name, "skip", f"npz load failed: {e}")
+    else:
+        try:
+            sfreq = _peek_raw_sfreq(file_path)
+        except Exception as e:
+            return (file_path.name, "skip", f"sfreq probe failed: {e}")
+    cfg = _runtime_cfg(cfg, sfreq)
+
+    expected_fingerprint = make_wiener_cache_fingerprint(cfg, mode)
+
+    # 缓存校验：检查 EDF 文件 + 元数据 NPZ
+    edf_specific = out_path.with_name(f"{base_stem}_specific.edf")
+    edf_coherent = out_path.with_name(f"{base_stem}_coherent.edf")
+    npz_meta = out_path.with_name(f"{base_stem}_meta.npz")
+    if edf_specific.exists() and edf_coherent.exists() and npz_meta.exists() and not force:
+        with np.load(npz_meta, allow_pickle=True) as data:
+            sv = data["schema_version"] if "schema_version" in data.files else None
+            if sv is None or int(sv) < ECMAD_CACHE_SCHEMA_VERSION:
+                raise ValueError(
+                    f"Old ECMAD cache schema (schema_version={sv}, expected "
+                    f"{ECMAD_CACHE_SCHEMA_VERSION}). Re-run with --force."
+                )
+            cached_fingerprint = (
+                str(data["ECMAD_config_fingerprint"])
+                if "ECMAD_config_fingerprint" in data.files
+                else ""
+            )
+        if cached_fingerprint != expected_fingerprint:
+            raise ValueError(
+                "ECMAD cache configuration mismatch. Re-run with --force."
+            )
+        return (file_path.name, "cached", None)
+
+    # 导入分解函数（直接从各模块导入，__init__ 为空时不依赖包级暴露）
+    from eeg_bg.decomposition.wiener import decompose_epoch
+    from eeg_bg.decomposition.wiener_phasegated import decompose_epoch as decompose_epoch_phasegated
+    from eeg_bg.decomposition.wiener_scalar import decompose_epoch as decompose_epoch_scalar
+    from eeg_bg.decomposition.wiener_zerophase import decompose_epoch as decompose_epoch_zerophase
+
+    _mode_dispatch = {
+        "frequency": decompose_epoch,
+        "phasegated": decompose_epoch_phasegated,
+        "scalar": decompose_epoch_scalar,
+        "zerophase": decompose_epoch_zerophase,
     }
-    # Compare a stable JSON representation of paths and effective settings.
-    frozen_bytes = json.dumps(frozen, indent=2, sort_keys=True, default=str).encode()
-    frozen_path = output / "run_config.json"
-    if frozen_path.exists() and frozen_path.read_bytes() != frozen_bytes:
-        raise ValueError(f"Input or configuration changed. Use a new output directory: {output}")
-    atomic_write(frozen_path, frozen_bytes)
-    atomic_write(output / "subject_split.csv", subjects.to_csv(index=False).encode())
-    cache = output / "epochs"
-    cache.mkdir(exist_ok=True)
-    jobs = [(source, cache / (source.stem + ".npz"), cfg) for source in sources]
-    rows = []
-    with ProcessPoolExecutor(max_workers=workers) as pool:
-        for i, (recording, count) in enumerate(pool.map(prepare_record, jobs), start=1):
-            rows.append({"recording_id": recording, "participant_id": recording.split("_")[0],
-                         "n_epochs": count})
-            if i % 20 == 0 or i == len(jobs):
-                print(f"ECMAD {i}/{len(jobs)} recordings", flush=True)
-    records = pd.DataFrame(rows).merge(
-        subjects[["participant_id", "split", "label", "class_name", "exclusion_reason"]],
-        on="participant_id", validate="many_to_one",
-    )
-    counts = records.groupby("participant_id")["n_epochs"].sum()
-    missing = subjects.loc[
-        subjects["split"].ne("excluded") & subjects["participant_id"].map(counts).eq(0),
-        "participant_id",
-    ]
-    if not missing.empty:
-        raise ValueError(f"No retained EEG for {missing.tolist()}")
-    atomic_write(output / "recordings.csv", records.to_csv(index=False).encode())
+    decompose = _mode_dispatch[mode]
 
+    # ---- 载入数据 ----
+    if source_mode != "npz":  # raw / other 模式：EDF/BDF/FIF/BrainVision/EEGLAB（已预处理文件也属此类）
+        try:
+            raw = _load_raw_eeg(file_path)
+            epochs, ch_names = _raw_to_epochs(raw, cfg)
+            subject_id = _stem_without_raw_suffix(file_path)
+            meta_data = {
+                "subject_id": subject_id,
+                "ch_names": np.array(ch_names, dtype=object),
+                "split": "raw_import",
+                "original_file": str(file_path),
+                "label": 0,
+            }
+        except Exception as e:
+            return (file_path.name, "skip", f"raw file load failed: {e}")
 
-def condition_specs(cfg):
-    yield "raw", ("raw",), None
-    for phase in cfg["ds003478"]["phase_thresholds_rad"]:
-        keys = tuple(f"{phase_key(phase)}_{condition}" for condition in COMPONENTS[:2])
-        yield keys[0], keys[:1], phase
-        yield keys[1], keys[1:], phase
-        yield f"{phase_key(phase)}_{COMPONENTS[2]}", keys, phase
+    if epochs.shape[0] == 0:
+        return (file_path.name, "skip", "no valid epochs")
 
+    # ---- 跨 epoch 边界平滑（overlap-save + 交叉淡化，与 ECMAD3 一致）----
+    # 对每个 epoch 构造扩展窗 = [前一 epoch 尾部 half] + [当前 epoch] +
+    # [后一 epoch 头部 half]，在扩展窗上做 Wiener 分解，使边界两侧的 Welch
+    # 窗共同计算（消除 FFT 边缘效应）。再对相邻 epoch 共享的重叠 half 区做
+    # 升余弦（Hann）交叉淡化，使不同 epoch 各自估计的滤波器在边界处连续过渡。
+    nperseg = int(cfg["wiener"]["nperseg"])
+    n_epochs = len(epochs)
+    n_times = epochs[0].shape[1]
+    half = min(nperseg // 2, n_times)
 
-def read_records(output):
-    records = pd.read_csv(output / "recordings.csv")
-    return records.loc[(records["split"] != "excluded") & (records["n_epochs"] > 0)]
+    results = []
+    coh_blocks = []  # coh_blocks[i] 覆盖 [i*n_times, (i+1)*n_times + half]
+    for i, epoch in enumerate(epochs):
+        cfg["wiener"].pop("_smooth_lead_in", None)
+        cfg["wiener"].pop("_smooth_lead_out", None)
 
+        parts = []
+        if i > 0 and half > 0:
+            parts.append(epochs[i - 1][:, -half:])   # 前一 epoch 尾部 half
+        parts.append(epoch)
+        if i < n_epochs - 1 and half > 0:
+            parts.append(epochs[i + 1][:, :half])    # 后一 epoch 头部 half
+        ext = np.concatenate(parts, axis=1) if len(parts) > 1 else epoch
+        lead_len = half if (i > 0 and half > 0) else 0
 
-def matrix_for_split(output, records, directory, keys, split, normalize=None):
-    chunks = []
-    rows = []
-    for record in records.loc[records["split"].eq(split)].itertuples():
-        with np.load(output / directory / f"{record.recording_id}.npz") as data:
-            values = data[keys[0]] if len(keys) == 1 else np.concatenate(
-                [data[key] for key in keys], axis=1,
-            )
-            if normalize is not None:
-                values = normalize(values)
-            if len(values) != record.n_epochs:
-                raise ValueError(f"Epoch count mismatch for {record.recording_id}")
-            chunks.append(values)
-            rows.append(pd.DataFrame({
-                "participant_id": record.participant_id,
-                "label": int(record.label),
-                "recording_id": record.recording_id,
-                "epoch_start_sample": data["starts"],
-            }))
-    return np.concatenate(chunks), pd.concat(rows, ignore_index=True)
+        # epochs 统一为 (n_ch, n_times)，与 decompose_epoch 期望一致
+        r = decompose(ext, ch_names, cfg, subject_id=subject_id, epoch_idx=i)
+        out_len = n_times + (half if i < n_epochs - 1 else 0)
+        coh_blocks.append(r.coherent[:, lead_len:lead_len + out_len])
 
-
-def equal_subject_weights(rows):
-    counts = rows.groupby("participant_id")["label"].transform("size")
-    return 1.0 / counts.to_numpy(dtype=np.float64)
-
-
-def subject_predictions(rows, scores):
-    return rows.assign(pred_proba=scores).groupby("participant_id", as_index=False).agg(
-        true_label=("label", "first"), pred_proba=("pred_proba", "mean"),
-        n_epochs=("label", "size"),
-    )
-
-
-def evaluate(path, validation, test, *, threshold=None):
-    from eeg_bg.ml.erp_eegnet import (
-        classification_metrics, select_balanced_accuracy_threshold,
-    )
-
-    if threshold is None:
-        threshold = select_balanced_accuracy_threshold(
-            validation["true_label"].to_numpy(), validation["pred_proba"].to_numpy(),
+        results.append(
+            {"candidate_keys": r.candidate_keys,
+             "candidate_status": r.candidate_status,
+             "candidate_coherence": r.candidate_coherence,
+             "candidate_max_abs_h": r.candidate_max_abs_h,
+             "phase_gate_pass_fraction": r.phase_gate_pass_fraction,
+             "candidate_fusion_weight": r.candidate_fusion_weight,
+             "skipped_pairs": r.skipped_pairs,
+             }
         )
-    metrics = {}
-    for split, frame in (("validation", validation), ("test", test)):
-        frame["predicted_label"] = (frame["pred_proba"] >= threshold).astype(int)
-        frame.to_csv(path / f"{split}_predictions.csv", index=False)
-        metrics[split] = classification_metrics(frame.true_label, frame.pred_proba, threshold)
-    return metrics
-
-
-def write_npz(path, payload):
-    temp = path.with_suffix(".tmp.npz")
-    np.savez(temp, **payload)
-    temp.replace(path)
-
-
-def write_torch(path, payload):
-    import torch
-
-    temp = path.with_suffix(".tmp")
-    torch.save(payload, temp)
-    temp.replace(path)
-
-
-def extract_record_features(args):
-    from eeg_bg.features.profiles import PROFILES
-
-    source, target, cfg, keys = args
-    if target.exists():
-        return
-    profile = PROFILES[cfg["ds003478"]["feature_profile"]]
-    sfreq = cfg["preprocessing"]["target_sfreq"]
-    nperseg = cfg["wiener"]["nperseg"]
-    freq_band = tuple(cfg["wiener"]["freq_band"])
-    connectivity_nperseg = cfg["ml"]["features"]["connectivity"]["nperseg"]
-    with np.load(source) as data:
-        features = {
-            key: np.asarray([
-                profile.extract_fn(epoch, cfg["channels"]["standard_19"], sfreq, nperseg,
-                                   freq_band, connectivity_nperseg)
-                for epoch in data[key]
-            ], dtype=np.float32)
-            for key in keys
-        }
-        write_npz(target, {"starts": data["starts"], **features})
-
-
-def prepare_features(output, records, cfg, specs, workers):
-    target = output / "features"
-    target.mkdir(exist_ok=True)
-    keys = sorted({key for _, keys, _ in specs for key in keys})
-    jobs = [(output / "epochs" / filename, target / filename, cfg, keys)
-            for filename in (f"{name}.npz" for name in records["recording_id"])]
-    with ProcessPoolExecutor(max_workers=workers) as pool:
-        for i, _ in enumerate(pool.map(extract_record_features, jobs), start=1):
-            if i % 20 == 0 or i == len(jobs):
-                print(f"XGBoost features {i}/{len(jobs)} recordings", flush=True)
-
-
-def validation_ap(frame):
-    from sklearn.metrics import average_precision_score
-
-    return float(average_precision_score(frame["true_label"], frame["pred_proba"]))
-
-
-def fit_xgboost(output, path, records, keys, cfg, workers):
-    import matplotlib
-    matplotlib.use("Agg")
-    import joblib
-    from sklearn.preprocessing import StandardScaler
-    from xgboost import XGBClassifier
-
-    from eeg_bg.features.profiles import PROFILES
-    from eeg_bg.ml.shap_analysis import compute_shap_values, plot_shap_summary
-    from eeg_bg.ml.xgb_pipeline import find_optimal_threshold, train_xgboost
-
-    train_x, train_rows = matrix_for_split(output, records, "features", keys, "train")
-    val_x, val_rows = matrix_for_split(output, records, "features", keys, "validation")
-    model_path = path / "model.ubj"
-    scaler_path = path / "scaler.joblib"
-    selection_path = path / "training_parameters.json"
-    if model_path.exists() and selection_path.exists():
-        model = XGBClassifier()
-        model.load_model(model_path)
-        scaler = joblib.load(scaler_path)
-        val_x = scaler.transform(val_x)
-        selection = json.loads(selection_path.read_text())
-    else:
-        scaler = StandardScaler()
-        train_x = scaler.fit_transform(train_x)
-        val_x = scaler.transform(val_x)
-        training_cfg = deepcopy(cfg)
-        training_cfg["ml"]["xgboost"]["fixed"].update(device="cpu", n_jobs=1)
-        print(f"XGBoost {path.name}: TUEP grouped grid search", flush=True)
-        model = train_xgboost(
-            train_x, train_rows["label"].to_numpy(), val_x, val_rows["label"].to_numpy(),
-            training_cfg, groups=train_rows["participant_id"].to_numpy(), grid_n_jobs=workers,
-        )
-        selection = {
-            "best_iteration": model.best_iteration,
-            "best_validation_epoch_auroc": model.best_score,
-            "parameters": model.get_xgb_params(),
-        }
-        model.save_model(path / "model.tmp.ubj")
-        joblib.dump(scaler, scaler_path)
-        atomic_write(selection_path, json.dumps(selection, indent=2, allow_nan=False).encode())
-        (path / "model.tmp.ubj").replace(model_path)
-    test_x, test_rows = matrix_for_split(output, records, "features", keys, "test")
-    test_x = scaler.transform(test_x)
-    validation = subject_predictions(val_rows, model.predict_proba(val_x)[:, 1])
-    test = subject_predictions(test_rows, model.predict_proba(test_x)[:, 1])
-    metrics = evaluate(path, validation, test, threshold=find_optimal_threshold(validation))
-    metrics["selection"] = selection
-    # Prediction uses the stopping point. Use the same tree prefix for SHAP.
-    stopped_booster = model.get_booster()[:model.best_iteration + 1]
-    base_names = PROFILES[cfg["ds003478"]["feature_profile"]].names
-    names = base_names if len(keys) == 1 else [
-        f"{component}:{name}" for component in COMPONENTS[:2] for name in base_names
-    ]
-    values = compute_shap_values(stopped_booster, test_x, names)
-    if values.shape != test_x.shape or not np.isfinite(values).all():
-        raise ValueError("Invalid XGBoost SHAP output")
-    write_npz(path / "shap_test.npz", {"values": values, "names": names, "features": test_x})
-    test_rows.to_csv(path / "shap_test_epochs.csv", index=False)
-    importance = pd.DataFrame({
-        "feature": names,
-        "mean_abs_shap": np.average(np.abs(values), axis=0,
-                                    weights=equal_subject_weights(test_rows)),
-    })
-    importance.sort_values("mean_abs_shap", ascending=False).to_csv(
-        path / "shap_feature_importance.csv", index=False,
-    )
-    plot_shap_summary(values, test_x, names, title=f"{path.name} test TreeSHAP",
-                      output_path=path / "shap_summary.png")
-    return metrics
-
-
-def normalize_epochs(values):
-    avg = values.mean(axis=-1, keepdims=True)
-    sd = values.std(axis=-1, keepdims=True)
-    return (values - avg) / np.maximum(sd, 1e-6)
-
-
-def sample_each_subject(rows, rng, limit):
-    return np.concatenate([
-        rng.choice(indices, size=min(limit, len(indices)), replace=False)
-        for indices in rows.groupby("participant_id").indices.values()
-    ])
-
-
-def eegnet_shap(model, train_x, train_rows, test_x, test_rows, path, keys, cfg,
-                full_maps=True):
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    import shap
-    import torch
-
-    settings = cfg["ds003478"]
-    rng = np.random.default_rng(settings["random_state"])
-    candidates = sample_each_subject(train_rows, rng, 1)
-    bg = rng.choice(candidates, min(len(candidates), settings["eegnet_shap_background_subjects"]),
-                    replace=False)
-    limit = settings.get("eegnet_shap_max_epochs_per_subject", 2)
-    explained = np.arange(len(test_rows)) if limit is None else sample_each_subject(
-        test_rows, rng, limit,
-    )
-    model.eval()
-    device = next(model.parameters()).device
-    explainer = shap.GradientExplainer(
-        model, train_x[bg].unsqueeze(1).to(device), batch_size=16,
-    )
-    values = []
-    for start in range(0, len(explained), 4):
-        selection = explained[start:start + 4]
-        batch = explainer.shap_values(test_x[selection].unsqueeze(1).to(device),
-                                      nsamples=settings["eegnet_shap_samples"],
-                                      rseed=settings["random_state"] + start)
-        values.append(np.asarray(batch, dtype=settings.get("eegnet_shap_storage_dtype"))[:, 0, :, :, 0])
-    values = np.concatenate(values)
-    if values.shape != tuple(test_x[explained].shape) or not np.isfinite(values).all():
-        raise ValueError("Invalid EEGNet SHAP output")
-    channels = cfg["channels"]["standard_19"]
-    names = channels if len(keys) == 1 else [
-        f"{component}:{name}" for component in COMPONENTS[:2] for name in channels
-    ]
-    if full_maps:
-        write_npz(path / "shap_test.npz", {"values": values, "names": names})
-    else:
-        # Persist only the epoch-by-channel magnitude table the summarise stage
-        # reduces further; nothing downstream reads the full timepoint map.
-        write_npz(path / "shap_magnitudes.npz", {
-            "names": np.asarray(names),
-            "magnitudes": np.abs(values).mean(axis=-1),
-        })
-    explained_rows = test_rows.iloc[explained]
-    explained_rows.to_csv(path / "shap_test_epochs.csv", index=False)
-    train_rows.iloc[bg].to_csv(path / "shap_background_epochs.csv", index=False)
-    importance = np.average(np.abs(values).mean(axis=-1), axis=0,
-                            weights=equal_subject_weights(explained_rows))
-    ranking = pd.DataFrame({"channel": names, "mean_abs_shap": importance}).sort_values(
-        "mean_abs_shap", ascending=False,
-    )
-    ranking.to_csv(path / "shap_channel_importance.csv", index=False)
-    fig, ax = plt.subplots(figsize=(7, 5))
-    top = ranking.head(20).iloc[::-1]
-    ax.barh(top["channel"], top["mean_abs_shap"])
-    ax.set_xlabel("Subject-weighted mean absolute SHAP (probability)")
-    fig.tight_layout()
-    fig.savefig(path / "shap_summary.png", dpi=150)
-    plt.close(fig)
-
-
-def fit_eegnet(output, path, records, keys, cfg, device, workers, *, compute_shap=True,
-               positive_class="1=depressing (BDI ≥ 20)", full_maps=True):
-    import torch
-    from torch import nn
-    from torch.utils.data import DataLoader
-
-    from importlib import import_module
-    from eeg_bg.ml.cnn_model import EEGNet
-
-    tuep = import_module("23_train_tuep_component_eegnet")
-
-    model_cfg = cfg["ml"]["tuep_component_eegnet"]
-    condition = COMPONENTS[2] if len(keys) == 2 else keys[0].split("_")[-1]
-    seed = model_cfg["random_state"] + tuep.CONDITION_SEED_OFFSETS[condition]
-    tuep._set_random_seed(seed)
-    torch.set_num_threads(workers)
-    matrix_args = (output, records, "epochs", keys)
-
-    def load(split):
-        data, rows = matrix_for_split(*matrix_args, split, normalize=normalize_epochs)
-        return torch.from_numpy(data), rows
-
-    def predict(values, rows):
-        model.eval()
-        with torch.no_grad():
-            probabilities = torch.cat([
-                model(batch.to(device).unsqueeze(1)).flatten().cpu()
-                for batch in values.split(batch_size)
-            ]).numpy()
-        return subject_predictions(rows, probabilities)
-
-    train_x, train_rows = load("train")
-    val_x, val_rows = load("validation")
-    batch_size = model_cfg["batch_size"]
-    n_channels, n_times = train_x.shape[1:]
-    architecture = {"n_channels": n_channels, "n_times": n_times,
-                    **{key: model_cfg[key] for key in ("F1", "D", "dropout")}}
-    model = EEGNet(**architecture).to(device)
-    if device.type == "cpu":
-        model.to(memory_format=torch.channels_last)
-    optimizer = torch.optim.Adam(
-        model.parameters(), lr=model_cfg["lr"], weight_decay=model_cfg["weight_decay"],
-    )
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode="max", patience=model_cfg["lr_patience"], factor=model_cfg["lr_factor"],
-    )
-    criterion = nn.BCELoss(reduction="none")
-    patients = [
-        {"epochs": train_x[indices], "label": int(train_rows["label"].iloc[indices[0]])}
-        for indices in train_rows.groupby("participant_id").indices.values()
-    ]
-    class_weights = tuep.patient_class_weights(patients)
-    train_rng = torch.Generator().manual_seed(seed)
-    loader = DataLoader(
-        patients, batch_size=None, shuffle=True, num_workers=model_cfg["num_workers"],
-        generator=train_rng,
-    )
-    best_score, best_epoch, best_state = -np.inf, 0, None
-    history = []
-    progress_path = path / "last_training.pt"
-    backend = getattr(torch, device.type) if device.type != "cpu" else None
-    if progress_path.exists():
-        cached = torch.load(progress_path, map_location="cpu", weights_only=True)
-        model.load_state_dict(cached["model"])
-        optimizer.load_state_dict(cached["optimizer"])
-        scheduler.load_state_dict(cached["scheduler"])
-        train_rng.set_state(cached["train_rng"])
-        torch.set_rng_state(cached["cpu_rng"])
-        if backend is not None and cached["device"] == str(device):
-            backend.set_rng_state(cached["device_rng"])
-        history = cached["history"]
-        best_score, best_epoch, best_state = cached["best"]
-    stale_epochs = len(history) - best_epoch
-    for epoch in range(len(history) + 1, model_cfg["max_epochs"] + 1):
-        if stale_epochs >= model_cfg["patience"]:
-            break
-        loss = tuep._train_epoch(
-            model, loader, optimizer, criterion, device, class_weights,
-            batch_size, model_cfg["records_per_step"],
-        )
-        score = validation_ap(predict(val_x, val_rows))
-        scheduler.step(score)
-        history.append({"epoch": epoch, "training_loss": loss,
-                        "validation_auprc": score, "lr": optimizer.param_groups[0]["lr"]})
-        if epoch == 1 or epoch % 5 == 0:
-            print(f"EEGNet {path.name} epoch {epoch}: val AP {score:.3f}", flush=True)
-        if score > best_score:
-            best_score, best_epoch = score, epoch
-            best_state = {key: tensor.detach().cpu().clone()
-                          for key, tensor in model.state_dict().items()}
-        stale_epochs = epoch - best_epoch
-        write_torch(progress_path, {
-            "model": model.state_dict(), "optimizer": optimizer.state_dict(),
-            "scheduler": scheduler.state_dict(), "train_rng": train_rng.get_state(),
-            "cpu_rng": torch.get_rng_state(),
-            "device_rng": backend.get_rng_state() if backend is not None else None,
-            "device": str(device), "history": history, "best": (best_score, best_epoch, best_state),
-        })
-    model.load_state_dict(best_state)
-    write_torch(path / "best_model.pt", {
-        "architecture": architecture, "state_dict": best_state,
-        "positive_class": positive_class,
-    })
-    pd.DataFrame(history).to_csv(path / "history.csv", index=False)
-    validation = predict(val_x, val_rows)
-    del val_x
-    test_x, test_rows = load("test")
-    metrics = evaluate(path, validation, predict(test_x, test_rows))
-    metrics["selection"] = {"epoch": best_epoch}
-    metrics["device"] = str(device)
-    if compute_shap:
-        eegnet_shap(model, train_x, train_rows, test_x, test_rows, path, keys, cfg,
-                    full_maps=full_maps)
-    return metrics
-
-
-def train_models(method, output, cfg, workers, device_arg):
-    import torch
-
-    if device_arg == "auto":
-        device_arg = "cuda" if torch.cuda.is_available() else (
-            "mps" if torch.backends.mps.is_available() else "cpu"
-        )
-    records = read_records(output)
-    specs = list(condition_specs(cfg))
-    if method == "xgboost":
-        prepare_features(output, records, cfg, specs, workers)
-    for condition, keys, phase in specs:
-        path = output / method / condition
-        path.mkdir(parents=True, exist_ok=True)
-        metrics_path = path / "metrics.json"
-        if metrics_path.exists():
+    # 诊断数组构建逻辑
+    _diag_keys = ["candidate_status", "candidate_coherence",
+                  "candidate_max_abs_h", "phase_gate_pass_fraction",
+                  "candidate_fusion_weight"]
+    _diag_arrays: dict[str, np.ndarray] = {}
+    for k in _diag_keys:
+        arrs = [r[k] for r in results]
+        if all(a is None for a in arrs):
             continue
-        print(f"Training {method} {condition}", flush=True)
-        if method == "eegnet":
-            metrics = fit_eegnet(output, path, records, keys, cfg,
-                                 torch.device(device_arg), workers)
+        elif all(isinstance(a, np.ndarray) for a in arrs):
+            _diag_arrays[k] = np.stack(arrs, axis=0)
         else:
-            metrics = fit_xgboost(output, path, records, keys, cfg, workers)
-        metrics["phase_rad"] = phase
-        atomic_write(metrics_path, json.dumps(metrics, indent=2, allow_nan=False).encode())
-        print(f"{method} {condition} complete, test AUROC {metrics['test']['auroc']:.3f}",
-              flush=True)
+            _diag_arrays[k] = np.array(arrs, dtype=object)
+    skipped_arr = np.empty(len(results), dtype=object)
+    for i, r in enumerate(results):
+        skipped_arr[i] = list(r.get("skipped_pairs") or [])
+    _first = results[0] if results else {}
+    ck = _first.get("candidate_keys")
+    _ck_arr = np.array(ck, dtype=object) if ck else np.array([], dtype=object)
 
-
-def paired_auroc(y, predictions, reference, seed):
-    pos, neg = y == 1, y == 0
-
-    def pair_scores(probabilities):
-        difference = probabilities[pos, None] - probabilities[None, neg]
-        return (difference > 0) + 0.5 * (difference == 0)
-
-    delta = pair_scores(predictions) - pair_scores(reference)
-    rng = np.random.default_rng(seed)
-    weights = [rng.multinomial(n, np.full(n, 1 / n), size=4000) / n
-               for n in (pos.sum(), neg.sum())]
-    samples = np.einsum("bi,ij,bj->b", weights[0], delta, weights[1])
-    return delta.mean(), *np.quantile(samples, [0.025, 0.975])
-
-
-def compare(output, cfg):
-    lines = []
-    contributions = []
-    split = pd.read_csv(output / "subject_split.csv")
-    cohort = split.loc[split["split"].eq("test")].set_index("participant_id")["label"].astype(int)
-    for method in ("eegnet", "xgboost"):
-        base = pd.read_csv(output / method / "raw" / "test_predictions.csv").set_index("participant_id")
-        for condition, _, phase in condition_specs(cfg):
-            path = output / method / condition
-            result = json.loads((path / "metrics.json").read_text())
-            frame = pd.read_csv(path / "test_predictions.csv").set_index("participant_id")
-            if not frame["true_label"].sort_index().equals(cohort.sort_index()):
-                raise ValueError(f"Test cohort mismatch: {path}")
-            delta, low, high = paired_auroc(
-                frame["true_label"].to_numpy(), frame["pred_proba"].to_numpy(),
-                base.loc[frame.index, "pred_proba"].to_numpy(), cfg["ds003478"]["random_state"],
+    # ---- 组装整段 cohesive：边界重叠区升余弦（Hann）交叉淡化 ----
+    total = n_epochs * n_times
+    n_ch = epochs[0].shape[0]
+    cont_raw = np.concatenate(epochs, axis=1)          # (n_ch, total)
+    coherent_cont = np.zeros((n_ch, total))
+    first_blk = coh_blocks[0]
+    coherent_cont[:, :n_times] = first_blk[:, :n_times]
+    for b in range(1, n_epochs):
+        start = b * n_times
+        prev_blk = coh_blocks[b - 1]                    # 覆盖 [(b-1)*nt, b*nt+half]
+        cur_blk = coh_blocks[b]                         # 覆盖 [b*nt, (b+1)*nt(+half)]
+        ov = min(half, total - start)
+        if ov > 0:
+            # 升余弦（Hann）权重：两端斜率均为 0，消除线性交叉淡化在边界处的导数断点
+            ramp = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, ov)))
+            coherent_cont[:, start:start + ov] = (
+                (1.0 - ramp) * prev_blk[:, n_times:n_times + ov]
+                + ramp * cur_blk[:, :ov]
             )
-            lines.append({
-                "method": method, "condition": condition, "phase_rad": phase,
-                **{f"{part}_{key}": value for part in ("validation", "test")
-                   for key, value in result[part].items() if key != "confusion_matrix"},
-                "test_auroc_delta_vs_raw": delta, "delta_ci95_low": low, "delta_ci95_high": high,
-            })
-            if condition.endswith("_specific_coherent"):
-                field = "channel" if method == "eegnet" else "feature"
-                ranking = pd.read_csv(path / f"shap_{field}_importance.csv")
-                bank = ranking[field].str.split(":", n=1).str[0]
-                mass = ranking.groupby(bank)["mean_abs_shap"].sum()
-                total = mass.sum()
-                for component, value in mass.items():
-                    contributions.append({
-                        "method": method, "phase_rad": phase, "component": component,
-                        "sum_mean_abs_shap": value,
-                        "fraction_within_combined_model": value / total if total else np.nan,
-                    })
-    summary = pd.DataFrame(lines)
-    atomic_write(output / "comparison.csv", summary.to_csv(index=False).encode())
-    atomic_write(output / "comparison_shap_components.csv",
-                 pd.DataFrame(contributions).to_csv(index=False).encode())
-    write_report(output, summary, split, pd.DataFrame(contributions))
+        coherent_cont[:, start + ov:start + n_times] = cur_blk[:, ov:n_times]
+    specific_cont = cont_raw - coherent_cont
+    sfreq = cfg["preprocessing"]["target_sfreq"]
+
+    # ---- 构建 mne.Info ----
+    info = mne.create_info(ch_names=ch_names, sfreq=sfreq, ch_types="eeg", verbose=False)
+
+    # ---- 导出 specific 分量 ----
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_specific = mne.io.RawArray(specific_cont, info, verbose=False)
+    mne.export.export_raw(str(edf_specific), raw_specific, fmt="edf", overwrite=True, verbose=False)
+
+    # ---- 导出 coherent 分量 ----
+    raw_coherent = mne.io.RawArray(coherent_cont, info, verbose=False)
+    mne.export.export_raw(str(edf_coherent), raw_coherent, fmt="edf", overwrite=True, verbose=False)
+
+    # ---- 保留 NPZ 诊断数据（可选）----
+    np.savez_compressed(
+        npz_meta,
+        schema_version=ECMAD_CACHE_SCHEMA_VERSION,
+        ECMAD_config_fingerprint=expected_fingerprint,
+        candidate_keys=_ck_arr,
+        skipped_pairs=skipped_arr,
+        **copy_cache_metadata(meta_data),
+        **_diag_arrays,
+    )
+    return (file_path.name, "done", None)
 
 
-def write_report(output, summary, split, contributions):
-    counts = split.groupby(["split", "class_name"]).size().unstack(fill_value=0)
-    sections = [
-        "# ds003478 ECMAD 分类比较",
-        "",
-        "| 分区 | depressing | healthy |",
-        "|---|---:|---:|",
-        *(f"| {name} | {row['depressing']} | {row['healthy']} |"
-          for name, row in counts.iterrows()),
-        "",
-        "标签依据 BDI ≥ 20 和 BDI ≤ 13。分类结果衡量对 BDI 分组的区分能力。",
-        "以各受试者的平均 epoch 概率计算指标。ΔAUROC 相对同一模型架构的 raw，"
-        "区间采用 4,000 次按类别分层的配对受试者 bootstrap，未经多重比较校正。",
-        "",
-    ]
-    for method, rows in summary.groupby("method", sort=False):
-        selected = rows.loc[rows["validation_auprc"].idxmax()]
-        sections.extend([
-            f"## {method}",
-            "",
-            f"按验证集 AUPRC 选出的条件为 `{selected.condition}`。",
-            "",
-            "| 条件 | 验证 AUPRC | 测试 AUROC | 测试 AUPRC | 平衡准确率 | F1 | ΔAUROC [95% CI] |",
-            "|---|---:|---:|---:|---:|---:|---:|",
-            *(f"| {r.condition} | {r.validation_auprc:.3f} | {r.test_auroc:.3f} | "
-              f"{r.test_auprc:.3f} | {r.test_balanced_accuracy:.3f} | {r.test_f1:.3f} | "
-              f"{r.test_auroc_delta_vs_raw:+.3f} [{r.delta_ci95_low:+.3f}, "
-              f"{r.delta_ci95_high:+.3f}] |" for r in rows.itertuples()),
-            "",
-        ])
-    sections.extend([
-        "## 拼接组的 SHAP 贡献",
-        "",
-        "| 模型 | 相位阈值（rad） | 分量 | 模型内绝对贡献占比 |",
-        "|---|---:|---|---:|",
-        *(f"| {r.method} | {r.phase_rad:g} | {r.component} | "
-          f"{r.fraction_within_combined_model:.1%} |" for r in contributions.itertuples()),
-        "",
-        "贡献以受试者等权的平均绝对 SHAP 为基础。EEGNet 计算训练背景下的 "
-        "expected gradients，XGBoost 计算 TreeSHAP。占比只在各自拼接模型中解释。",
-        "",
-    ])
-    atomic_write(output / "comparison.md", "\n".join(sections).encode())
+# ============================================================
+# Sweep: 参数自动化 —— 仅 phase_gate_threshold_rad
+# ============================================================
+
+def _listify(x):
+    """把标量 / None / 列表归一化为 list；None 或 空 → None。"""
+    if x is None:
+        return None
+    if isinstance(x, (list, tuple)):
+        clean = [v for v in x if v is not None]
+        return clean if clean else None
+    return [x]
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("prepare", "xgboost", "eegnet", "compare", "all"))
-    parser.add_argument("--config", type=Path, default=ROOT / "configs/ECMAD.yaml")
-    parser.add_argument("--data-dir", type=Path)
-    parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--device", choices=("auto", "cpu", "mps", "cuda"), default="auto")
-    args = parser.parse_args()
-    if args.workers < 1:
-        parser.error("--workers must be positive")
-    cfg = load_config(args.config)
-    phases = cfg["ds003478"]["phase_thresholds_rad"]
-    if len(set(phases)) != 4 or not all(0 <= p <= np.pi for p in phases):
-        parser.error("Expected four distinct phase thresholds in [0, pi]")
-    channels = cfg["channels"]["standard_19"]
-    groups = cfg["channels"]["channel_groups"]
-    if set().union(*map(set, groups)) != set(channels):
-        parser.error("ECMAD groups must cover the selected channels with exact spelling")
-    data_root = (args.data_dir or Path(cfg["paths"]["data_root"])).expanduser().resolve()
-    output = (args.output_dir or Path(cfg["paths"]["results_dir"])).expanduser().resolve()
-    output.mkdir(parents=True, exist_ok=True)
-    stages = ("prepare", "eegnet", "xgboost", "compare") if args.stage == "all" else (args.stage,)
-    for stage in stages:
-        with (output / f".{stage}.lock").open("a") as lock, threadpool_limits(1):
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as error:
-                raise RuntimeError(f"Stage {stage} is already running in {output}") from error
-            if stage == "prepare":
-                prepare(data_root, output, cfg, args.workers)
-                continue
-            frozen = json.loads((output / "run_config.json").read_text())
-            if frozen["config"] != cfg:
-                raise ValueError(f"Configuration differs from the prepared data in {output}")
-            if stage == "compare":
-                compare(output, cfg)
+def _build_sweep_cfgs(cfg: dict,
+                      sweep_enabled: bool,
+                      cli_phase_gate: list | None,
+                      cli_sweep_tag: str | None) -> list[tuple[str, dict]]:
+    """返回 ``[(sweep_subdir_or_empty, cfg_variant), ...]``。
+
+    - 不启用 sweep 时只返回 ``[("", cfg)]``。
+    - 启用 sweep 时按 ``phase_gate_threshold_rad`` 列表展开；
+      每个 cfg_variant 已把 ``phase_gate_threshold_rad`` 写入 ``cfg["wiener"]``；
+      ``subdir`` 形如 ``sweep_g0.05``。
+    """
+    sweep_cfg = cfg.get("sweep", {}) or {}
+    enabled = sweep_enabled or bool(sweep_cfg.get("enabled", False))
+
+    if not enabled:
+        return [("", deepcopy(cfg))]
+
+    # CLI 覆盖 yaml
+    pg_vals = _listify(cli_phase_gate) or _listify(sweep_cfg.get("phase_gate_threshold_rad"))
+
+    if pg_vals is None or not pg_vals:
+        print("⚠️ sweep 已启用但未提供 phase_gate_threshold_rad 列表，"
+              "退化为单组参数运行。")
+        return [("", deepcopy(cfg))]
+
+    effective_tag = cli_sweep_tag or sweep_cfg.get("tag")
+    if isinstance(effective_tag, str):
+        effective_tag = effective_tag.strip() or None
+
+    variants = []
+    for pg in pg_vals:
+        pg_val = float(pg)
+        variant_cfg = deepcopy(cfg)
+        variant_cfg.setdefault("wiener", {})["phase_gate_threshold_rad"] = pg_val
+
+        auto_tag = f"g{pg_val:g}"
+        if effective_tag:
+            # 列表长度为 1 时直接用用户 tag；否则 tag + auto_tag 保持唯一
+            if len(pg_vals) == 1:
+                subdir = f"sweep_{effective_tag}"
             else:
-                train_models(stage, output, cfg, args.workers, args.device)
+                subdir = f"sweep_{effective_tag}_{auto_tag}"
+        else:
+            subdir = f"sweep_{auto_tag}"
+        variants.append((subdir, variant_cfg))
+
+    return variants
+
+
+# ============================================================
+# 主流程
+# ============================================================
+def main(config_path: str, mode: str = "frequency", force: bool = False,
+         max_workers: int | None = None, source_mode: str = "raw",
+         raw_dir: str = None, input_file: str = None,
+         sweep: bool = False,
+         cli_phase_gate: list | None = None,
+         cli_sweep_tag: str | None = None) -> None:
+    config_path_obj = Path(config_path).resolve()
+    cfg = load_config(config_path_obj)
+
+    # 解析路径（工程框架标准：相对路径相对于项目根目录解析）
+    project_root = config_path_obj.parent.parent
+    cache_dir = Path(cfg["paths"]["cache_dir"])
+    if not cache_dir.is_absolute():
+        cache_dir = project_root / cache_dir
+
+    base_out_root = cache_dir / f"ECMAD_{mode}"
+
+    # 构建 sweep 参数变体
+    sweep_variants = _build_sweep_cfgs(
+        cfg, sweep, cli_phase_gate, cli_sweep_tag)
+
+    if len(sweep_variants) > 1:
+        print(f"🔁 SWEEP 模式: 共 {len(sweep_variants)} 组参数（仅 phase_gate_threshold_rad）")
+        for subdir, v in sweep_variants:
+            g = v["wiener"]["phase_gate_threshold_rad"]
+            print(f"   {subdir}/  →  phase_gate={g:g} rad")
+
+    # ---- 扫描文件（只扫一次，sweep 不改变输入集合） ----
+    source_mode_effective = source_mode
+    search_patterns = []
+    if input_file:
+        raw_input = Path(input_file)
+        if raw_input.is_absolute() or raw_input.exists():
+            input_path = raw_input.resolve()
+        else:
+            input_path = (project_root / raw_input).resolve()
+        if not input_path.exists():
+            print(f"⚠️ 输入文件不存在: {input_path}")
+            return
+        if _raw_suffix(input_path):
+            source_mode_effective = "other" if source_mode == "other" else "raw"
+        elif input_path.suffix.lower() == ".npz":
+            source_mode_effective = "npz"
+        else:
+            print(f"⚠️ 不支持的输入文件类型: {input_path.name}")
+            return
+        epoch_root = input_path.parent
+        scan_paths = [input_path]
+    elif source_mode == "npz":
+        epoch_root = cache_dir / "epochs"
+        scan_root = epoch_root
+        search_patterns = ["*.npz"]
+        scan_paths = list(dict.fromkeys(
+            p for pat in search_patterns for p in scan_root.rglob(pat)
+        ))
+        scan_paths.sort(key=lambda p: str(p))
+    elif source_mode in ("raw", "other"):
+        scan_root = Path(raw_dir) if raw_dir else Path(cfg["paths"]["data_root"])
+        if not scan_root.is_absolute():
+            scan_root = project_root / scan_root
+        epoch_root = scan_root
+        search_patterns = ["*.edf", "*.bdf", "*.fif", "*.fif.gz", "*.vhdr", "*.set"]
+        scan_paths = list(dict.fromkeys(
+            p for pat in search_patterns for p in scan_root.rglob(pat)
+        ))
+        scan_paths.sort(key=lambda p: str(p))
+    else:
+        raise ValueError(f"source_mode must be npz/raw/other, got {source_mode}")
+
+    if not scan_paths:
+        if not input_file:
+            print(f"⚠️ 在 {scan_root} 下未找到任何匹配文件 ({', '.join(search_patterns)})")
+        return
+
+    print(f"\n📂 找到 {len(scan_paths)} 个文件:")
+    for p in scan_paths[:10]:
+        print(f"   {p}")
+    if len(scan_paths) > 10:
+        print(f"   ... 等共 {len(scan_paths)} 个")
+
+    # ---- 对每组 sweep 变体执行批处理（变体是外层循环；文件并行是内层） ----
+    total_vars = len(sweep_variants)
+    for vi, (subdir, variant_cfg) in enumerate(sweep_variants, 1):
+        if source_mode_effective == "other":
+            # other 模式：不建 sweep 子目录，改用文件名 _g<phase_gate> 区分
+            pg = variant_cfg["wiener"].get("phase_gate_threshold_rad", None)
+            name_tag = f"g{pg:g}" if pg is not None else "g"
+            out_root = base_out_root
+        else:
+            name_tag = None
+            out_root = base_out_root / subdir if subdir else base_out_root
+        out_root.mkdir(parents=True, exist_ok=True)
+
+        if len(sweep_variants) > 1:
+            print(f"\n━━━ SWEEP [{vi}/{total_vars}] {subdir} → {out_root} ━━━")
+
+        args_list = [
+            (str(p), variant_cfg, str(epoch_root), str(out_root),
+             mode, force, source_mode_effective, name_tag)
+            for p in scan_paths
+        ]
+        n_workers = max_workers or os.cpu_count()
+
+        if len(args_list) == 1:
+            for a in args_list:
+                fname, status, msg = _process_ECMAD_file(a)
+                if status == "skip":
+                    print(f"  SKIP {fname}: {msg}")
+        else:
+            with ProcessPoolExecutor(max_workers=n_workers) as executor:
+                futures = {executor.submit(_process_ECMAD_file, args): args
+                           for args in args_list}
+                desc = "ECMAD" if len(sweep_variants) == 1 else f"ECMAD {subdir}"
+                with tqdm(total=len(futures), desc=desc) as pbar:
+                    for future in as_completed(futures):
+                        fname, status, msg = future.result()
+                        if status == "skip":
+                            tqdm.write(f"  SKIP {fname}: {msg}")
+                        pbar.update(1)
+
+    print("\nECMAD decomposition finished.")
+    if len(sweep_variants) > 1:
+        print(f"共完成 {len(sweep_variants)} 组参数 × {len(scan_paths)} 个文件 = "
+              f"{len(sweep_variants)*len(scan_paths)} 次 ECMAD 分解")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Run ECMAD decomposition on cached epochs / raw EEG")
+    parser.add_argument("--config", default="configs/ECMAD.yaml")
+    parser.add_argument(
+        "--mode", "--method",
+        dest="mode",
+        choices=["frequency", "phasegated", "scalar", "zerophase"],
+        default="phasegated",
+    )
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument(
+        "--workers", type=int, default=None,
+        help="Number of parallel worker processes (default: os.cpu_count())",
+    )
+    parser.add_argument(
+        "--source-mode",
+        choices=["npz", "raw", "other"],
+        default="raw",
+        help="Data source: npz(epoch cache) / raw(EDF/BDF/FIF/BrainVision/EEGLAB) "
+             "/ other(已预处理文件，输出文件名加 _g<phase_gate> 后缀)"
+    )
+    parser.add_argument(
+        "-i", "--input",
+        type=str, default=None,
+        help="单个输入文件路径（EDF/BDF/FIF/BrainVision/EEGLAB/NPZ）；指定后跳过目录扫描"
+    )
+    parser.add_argument(
+        "--raw-dir", type=str, default=None,
+        help="Custom raw file directory for raw mode; fallback to cfg data_root"
+    )
+
+    # ---- Sweep / 参数自动化 ----
+    parser.add_argument(
+        "--sweep", action="store_true",
+        help="启用 sweep 模式（按 yaml sweep 区或 CLI 列表跑多组 phase_gate_threshold_rad）"
+    )
+    parser.add_argument(
+        "--phase-gate", nargs="+", type=float, default=None,
+        help="Sweep: phase_gate_threshold_rad 多值（rad），例: 0.05 0.1 0.392"
+    )
+    parser.add_argument(
+        "--sweep-tag", type=str, default=None,
+        help="Sweep 输出目录的自定义后缀（默认按 phase_gate 值自动命名，如 g0.05）"
+    )
+    return parser
 
 
 if __name__ == "__main__":
-    main()
+    args = build_parser().parse_args()
+    main(args.config, args.mode, args.force, args.workers, args.source_mode,
+         args.raw_dir, args.input,
+         args.sweep, args.phase_gate, args.sweep_tag)

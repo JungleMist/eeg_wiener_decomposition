@@ -1,24 +1,93 @@
-extends: tuep_phase005.yaml
+# ECMAD 配置文件 — 适配 ERP-CORE Flankers 数据
+# ================================================================
 
+# Paths（工程框架标准：相对路径相对于项目根目录解析）
 paths:
-  data_root: ~/Data/ds003478-1.1.0
-  results_dir: results/ds003478_ecmad_bdi20_13_avgref
+  data_root: "data/raw/ERPCORE_FLANKERS"
+  cache_dir: "data/cache/ECMAD"
+  results_dir: "data/ECMAD_processed/"
 
+# Preprocessing（与 Wiener 分解参数紧耦合）
+#   epoch_length_sec 与 wiener.nperseg_sec 均以秒表示，运行时按文件实际
+#   sfreq 换算为样本数（nperseg = nperseg_sec × sfreq），使配置与输入采样率解耦。
+preprocessing:
+  epoch_length_sec: 12.0            # 秒；每个 epoch 长度（与 wiener.nperseg_sec 配对）
+  max_duration_sec: 300.0          # 秒；仅处理前 5 分钟（静息态分类足够，加速分解）
+  artifact_threshold_uv: 200.0    # µV；超过该峰值幅度的 epoch 整体丢弃
+  seizure_buffer_sec: 30.0        # 秒；发作标注边界两侧的排除缓冲区
+
+# channel_groups: 定义 G1–G6 运动伪影传导通路
+#   >2 通道的组建模 3-电极链；中间电极使用两侧邻居作为参考
 channels:
-  standard_19: [FP1, FP2, F7, F3, Fz, F4, F8, T3, C3, Cz, C4, T4, T5, P3, Pz, P4, T6, O1, O2]
+  # Flankers 数据实际 EEG 通道（30 导，不含 EOG）
+  standard_30:
+    - FP1
+    - F3
+    - F7
+    - FC3
+    - C3
+    - C5
+    - P3
+    - P7
+    - P9
+    - PO7
+    - PO3
+    - O1
+    - Oz
+    - Pz
+    - CPz
+    - FP2
+    - Fz
+    - F4
+    - F8
+    - FC4
+    - FCz
+    - Cz
+    - C4
+    - C6
+    - P4
+    - P8
+    - P10
+    - PO8
+    - PO4
+    - O2
+
+  # ECMAD 通道组（运动伪影传导路径）
   channel_groups:
-    - [FP1, FP2, F7, F3, Fz, F4, F8]
-    - [F3, T3, C3, Cz, T5, P3]
-    - [F4, T4, C4, T6, P4]
+    - [Fp1, Fp2, F7, F3, Fz, F4, F8]
+    - [FC3, T7, C3, Cz, CP3]
+    - [FC4, T8, C4, CPz, CP4]
     - [P3, P4, Pz, O1, O2]
 
-ds003478:
-  phase_thresholds_rad: [0.02, 0.05, 0.1, 1.0]
-  bdi_depressing_min: 20
-  bdi_healthy_max: 13
-  random_state: 42
-  test_fraction: 0.2
-  validation_fraction_within_development: 0.2
-  feature_profile: base211_conn80
-  eegnet_shap_samples: 64
-  eegnet_shap_background_subjects: 32
+
+  passthrough: [A1, A2]   # 不过滤的通道（EOG 已在读取时排除）
+
+# ECMAD 分解核心配置（修改需加 --force 重新运行）
+#   nperseg_sec 以秒表示，运行时换算为样本：nperseg = nperseg_sec × sfreq，
+#   使配置与原始文件采样率解耦，适配 EDF/BDF/FIF/BrainVision/EEGLAB 等
+#   不同 native 采样率的主流 EEG 格式。
+wiener:
+  mode: "phasegated"
+  nperseg_sec: 3.0                # 秒；Welch 窗长（原 500 samples @500Hz = 1s）
+  freq_band: [0.5, 45.0]          # [low_hz, high_hz]；相干性门控与分析频带
+  freq_resolution_hz: 0.5         # Hz；V1 相干性验证窗口（仅验证脚本使用）
+  coherence_threshold: 0.15
+  overlap_policy: "coherence_weighted"
+  filter_magnitude_threshold: 50.0
+  phase_gate_threshold_rad: 3.1  # 单次运行使用的默认相位门阈值
+
+# Sweep（自动参数搜索：仅 phase_gate_threshold_rad）
+#   - 启用后，对列表中的每个相位门阈值独立跑一遍 ECMAD，
+#     输出到 ECMAD_{mode}/sweep_g0.05/ 等子目录，互不冲突。
+#   - nperseg_sec / coherence_threshold 不参与 sweep，统一取 wiener.* 单值。
+#   - sweep.tag 是输出目录后缀；留空则自动按 phase_gate_threshold_rad
+#     生成（如 sweep_g0.05）。
+sweep:
+  enabled: false                  # 全局 sweep 开关；CLI --sweep 可覆盖
+  phase_gate_threshold_rad:       # 扫描的相位门阈值列表（rad）
+    - 0.02
+    - 0.05
+    - 0.1
+    - 1
+
+  tag:                            # （可选）自定义 sweep 输出目录后缀

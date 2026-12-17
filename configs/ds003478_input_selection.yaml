@@ -1,4 +1,4 @@
-extends: ECMAD.yaml
+extends: ds003478_ecmad.yaml
 paths:
   results_dir: results/ds003478_input_selection
 wiener:

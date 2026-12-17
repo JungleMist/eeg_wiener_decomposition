@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import average_precision_score, balanced_accuracy_score, f1_score, roc_auc_score
 
-import ECMAD as p
+import ds003478_ecmad as p
 from eeg_bg.config.settings import load_config
 from eeg_bg.features.profiles import PROFILES
 from run_ds003478_nested_cv import XGBOOST_PROTOCOL, complete
@@ -100,7 +100,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--config", type=Path, default=Path("configs/ECMAD.yaml"))
+    parser.add_argument("--config", type=Path, default=Path("configs/ds003478_ecmad.yaml"))
     args = parser.parse_args()
     cfg = load_config(args.config)
     records = p.read_records(args.cache)

@@ -17,6 +17,7 @@ from eeg_bg.decomposition.wiener import (
     decompose_epoch_with_fusion,
     decompose_subject,
     filter_magnitude_threshold_from_config,
+    nperseg_from_config,
 )
 from eeg_bg.decomposition.wiener_phasegated import (
     decompose_epoch as phasegated_decompose,
@@ -674,3 +675,43 @@ def test_decompose_subject_returns_list(synthetic_epochs_batch):
     results = decompose_subject(epochs, ch_names, "test_subject", cfg)
     assert len(results) == epochs.shape[0]
     assert all(isinstance(r, WienerResult) for r in results)
+
+
+def test_nperseg_from_config_supports_nperseg_and_nperseg_sec():
+    cfg_samples = {"preprocessing": {"target_sfreq": 250.0}, "wiener": {"nperseg": 128}}
+    cfg_sec = {"preprocessing": {"target_sfreq": 250.0}, "wiener": {"nperseg_sec": 3.0}}
+
+    assert nperseg_from_config(cfg_samples) == 128
+    assert nperseg_from_config(cfg_sec) == 750
+    assert nperseg_from_config({"wiener": {"nperseg_sec": 2.0}}, sfreq=500.0) == 1000
+
+
+def test_case_insensitive_channel_group_matching_and_fusion_weights():
+    sfreq = 125.0
+    n_times = 1000
+    times = np.arange(n_times) / sfreq
+    shared = 1e-5 * np.sin(2 * np.pi * 10.0 * times)  # Volt-scale 10 Hz
+    epoch = np.vstack([shared, shared, shared]).astype(np.float64)
+    cfg = {
+        "preprocessing": {"target_sfreq": sfreq},
+        "wiener": {
+            "nperseg_sec": 2.0,
+            "coherence_threshold": 0.15,
+            "filter_magnitude_threshold": 50.0,
+            "overlap_policy": "coherence_weighted",
+            "freq_band": [0.5, 45.0],
+        },
+        "channels": {
+            "channel_groups": [["Fp1", "Fp2"], ["Fp1", "Fz"]],
+            "passthrough": [],
+        },
+    }
+
+    result = decompose_epoch(epoch, ["FP1", "FP2", "FZ"], cfg)
+
+    assert np.all(result.group_coherent_gate_open)
+    assert result.channel_sources["FP1"] == ["Fp1-Fp2", "Fp1-Fz"]
+    idx = result.candidate_keys.index("Fp1-Fp2::Fp1")
+    assert result.candidate_fusion_weight[idx] == pytest.approx(0.5, abs=0.05)
+    assert np.std(result.coherent[0]) > 0.95 * np.std(shared)
+    np.testing.assert_allclose(result.specific + result.coherent, epoch, atol=1e-12)

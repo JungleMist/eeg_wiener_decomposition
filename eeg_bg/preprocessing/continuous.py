@@ -10,6 +10,7 @@ from eeg_bg.decomposition.wiener import (
     CANDIDATE_PROCESSED,
     CANDIDATE_SOLVE_FAILED,
     decompose_epoch as decompose_epoch_frequency,
+    nperseg_from_config,
     protected_band_from_config,
 )
 from eeg_bg.decomposition.wiener_phasegated import (
@@ -91,7 +92,7 @@ def wiener_continuous_raw(
     requested = int(round(local_cfg["preprocessing"]["epoch_length_sec"] * sfreq))
     n_times = min(data.shape[1], max(2, requested))
     local_cfg["wiener"]["nperseg"] = min(
-        int(local_cfg["wiener"]["nperseg"]), n_times
+        nperseg_from_config(local_cfg, sfreq), n_times
     )
     hop = max(1, n_times // 2)
     pad = hop if data.shape[1] > 1 else 0
@@ -186,7 +187,7 @@ def wiener_continuous_raw(
     return denoised, {
         "mode": mode,
         "coherent_gate_enabled": bool(
-            local_cfg["wiener"].get("coherent_gate_enabled", True)
+            local_cfg["wiener"].get("coherent_gate_enabled", False)
         ),
         "coherent_gate_threshold_uv": float(
             local_cfg["wiener"].get("coherent_gate_threshold_uv", 100.0)

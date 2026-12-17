@@ -77,17 +77,17 @@ def test_load_config_default_path_works():
     assert cfg["wiener"]["coherent_gate_threshold_uv"] == 100.0
 
 
-def test_load_config_defaults_and_can_disable_protected_band(tmp_path):
+def test_load_config_defaults_and_can_enable_protected_band(tmp_path):
     default_file = tmp_path / "defaulted.yaml"
     default_file.write_text("wiener: {}\n")
-    disabled_file = tmp_path / "disabled.yaml"
-    disabled_file.write_text("wiener:\n  protected_band_hz: null\n")
+    enabled_file = tmp_path / "enabled.yaml"
+    enabled_file.write_text("wiener:\n  protected_band_hz: [5.0, 20.0]\n")
 
-    assert load_config(default_file)["wiener"]["protected_band_hz"] == [
+    assert load_config(default_file)["wiener"]["protected_band_hz"] is None
+    assert load_config(enabled_file)["wiener"]["protected_band_hz"] == [
         5.0,
         20.0,
     ]
-    assert load_config(disabled_file)["wiener"]["protected_band_hz"] is None
 
 
 def test_load_config_defaults_and_overrides_coherent_gate(tmp_path):
@@ -96,14 +96,25 @@ def test_load_config_defaults_and_overrides_coherent_gate(tmp_path):
     override_file = tmp_path / "override.yaml"
     override_file.write_text(
         "wiener:\n"
-        "  coherent_gate_enabled: false\n"
+        "  coherent_gate_enabled: true\n"
         "  coherent_gate_threshold_uv: 250.0\n"
     )
 
     defaulted = load_config(default_file)["wiener"]
     overridden = load_config(override_file)["wiener"]
 
-    assert defaulted["coherent_gate_enabled"] is True
+    assert defaulted["coherent_gate_enabled"] is False
     assert defaulted["coherent_gate_threshold_uv"] == 100.0
-    assert overridden["coherent_gate_enabled"] is False
+    assert overridden["coherent_gate_enabled"] is True
     assert overridden["coherent_gate_threshold_uv"] == 250.0
+
+
+def test_load_config_ecmad_and_non_wiener_configs():
+    ecmad_cfg = load_config("configs/ECMAD.yaml")
+    assert ecmad_cfg["wiener"]["nperseg_sec"] == 3.0
+    assert ecmad_cfg["wiener"]["protected_band_hz"] is None
+    assert ecmad_cfg["wiener"]["coherent_gate_enabled"] is False
+
+    lp_cfg = load_config("configs/lowpass_sweep.yaml")
+    assert "wiener" not in lp_cfg
+    assert lp_cfg["lowpass"]["cutoffs"] == [30.0, 45.0, 60.0]

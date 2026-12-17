@@ -1,0 +1,22 @@
+# 低通滤波 sweep 配置文件
+# ================================================================
+# 对输入 EEG 文件分别按 lowpass.cutoffs 中的每个截止频率做低通滤波并导出，
+# 每个截止频率一个子目录（sweep_lp{cutoff}Hz/），便于对照不同低通截止效果。
+# 路径相对项目根目录解析。
+# ================================================================
+paths:
+  data_root: "data/tempdata"          # 缺省批量处理的目录
+  results_dir: "data/cache/lowpass_sweep/"   # 输出根目录（可用 -o 覆盖）
+
+lowpass:
+  # 低通 sweep 的截止频率列表（Hz）：对每个文件分别按每个截止频率滤波并导出
+  cutoffs: [30.0, 45.0, 60.0]
+
+  # Butterworth 低通阶数（sosfiltfilt 零相位）
+  order: 4
+
+  # 可选：低通滤波前先做带通 [low, high] Hz（null=跳过）
+  pre_bandpass: null
+
+  # 可选：工频陷波频率列表（如 [50.0]；空/缺省=跳过）
+  notch_freqs: []

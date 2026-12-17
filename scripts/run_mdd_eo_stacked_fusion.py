@@ -1864,7 +1864,7 @@ def parse_args():
         help="Output directory (inside the project)",
     )
     parser.add_argument(
-        "--config", default="configs/ECMAD.yaml",
+        "--config", default="configs/ds003478_ecmad.yaml",
         help="Config used for feature settings",
     )
     parser.add_argument(

@@ -28,15 +28,17 @@ def make_cache_key(edf_path: Path, start_sec: float, cfg: dict) -> str:
 
 def make_wiener_cache_fingerprint(cfg: dict, mode: str) -> str:
     """Hash the effective configuration that changes Wiener decomposition."""
+    from eeg_bg.decomposition.wiener import nperseg_from_config
+
     wiener = cfg["wiener"]
     fingerprint = {
         "mode": mode,
         "target_sfreq": cfg["preprocessing"]["target_sfreq"],
         "channel_groups": cfg["channels"]["channel_groups"],
-        "nperseg": wiener["nperseg"],
+        "nperseg": nperseg_from_config(cfg),
         "coherence_threshold": wiener["coherence_threshold"],
         "coherent_gate_enabled": wiener.get(
-            "coherent_gate_enabled", True
+            "coherent_gate_enabled", False
         ),
         "coherent_gate_threshold_uv": wiener.get(
             "coherent_gate_threshold_uv", 100.0
@@ -52,7 +54,7 @@ def make_wiener_cache_fingerprint(cfg: dict, mode: str) -> str:
         ),
         "freq_band": wiener["freq_band"],
         "protected_band_hz": wiener.get(
-            "protected_band_hz", [5.0, 20.0]
+            "protected_band_hz", None
         ),
     }
     raw = json.dumps(fingerprint, sort_keys=True, default=str)

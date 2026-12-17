@@ -211,11 +211,59 @@ def _max_target_ref_coherence(
     return max_coh
 
 
+def nperseg_from_config(cfg: dict, sfreq: float | None = None) -> int:
+    """Resolve the Welch window length in samples from ``wiener.nperseg`` or ``nperseg_sec``."""
+    wiener = cfg["wiener"]
+    nperseg_val = wiener.get("nperseg")
+    if nperseg_val is not None:
+        if isinstance(nperseg_val, bool):
+            raise ValueError("wiener.nperseg must be a positive integer")
+        nperseg = int(nperseg_val)
+        if nperseg < 1:
+            raise ValueError("wiener.nperseg must be >= 1")
+        return nperseg
+
+    if "nperseg_sec" not in wiener or wiener["nperseg_sec"] is None:
+        raise KeyError("wiener.nperseg or wiener.nperseg_sec must be configured")
+
+    nperseg_sec = float(wiener["nperseg_sec"])
+    if not np.isfinite(nperseg_sec) or nperseg_sec <= 0.0:
+        raise ValueError("wiener.nperseg_sec must be a finite positive number")
+
+    effective_sfreq = (
+        sfreq if sfreq is not None
+        else cfg.get("preprocessing", {}).get("target_sfreq")
+    )
+    if effective_sfreq is None:
+        raise KeyError(
+            "preprocessing.target_sfreq or sfreq is required when using wiener.nperseg_sec"
+        )
+    effective_sfreq = float(effective_sfreq)
+    if not np.isfinite(effective_sfreq) or effective_sfreq <= 0.0:
+        raise ValueError("sfreq must be a finite positive number")
+    return max(1, int(round(nperseg_sec * effective_sfreq)))
+
+
+def _resolve_channel_index(ch_names: list[str], target: str) -> int:
+    """Find channel index by exact match first, falling back to unique case-insensitive match."""
+    try:
+        return ch_names.index(target)
+    except ValueError:
+        pass
+    target_upper = target.upper()
+    matches = [idx for idx, name in enumerate(ch_names) if name.upper() == target_upper]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous case-insensitive channel match for {target!r}")
+    raise ValueError(f"Channel {target!r} not found in recording")
+
+
 def protected_band_from_config(
     cfg: dict,
 ) -> tuple[float, float] | None:
     """Return the optional closed frequency band protected from ECMAD."""
-    value = cfg["wiener"].get("protected_band_hz", [5.0, 20.0])
+    value = cfg["wiener"].get("protected_band_hz", None)
     if value is None:
         return None
     if not isinstance(value, (list, tuple)) or len(value) != 2:
@@ -257,7 +305,7 @@ def filter_magnitude_threshold_from_config(cfg: dict) -> float | None:
 def coherent_gate_from_config(cfg: dict) -> tuple[bool, float]:
     """Return and validate the group-level coherent power-gate settings."""
     wiener = cfg["wiener"]
-    enabled = wiener.get("coherent_gate_enabled", True)
+    enabled = wiener.get("coherent_gate_enabled", False)
     if not isinstance(enabled, bool):
         raise ValueError("wiener.coherent_gate_enabled must be a boolean")
     threshold = wiener.get("coherent_gate_threshold_uv", 100.0)
@@ -374,7 +422,7 @@ def decompose_epoch_with_fusion(
     coherence, which avoids the old group-order-dependent overwrite behavior.
     """
     sfreq = float(cfg["preprocessing"]["target_sfreq"])
-    nperseg = cfg["wiener"]["nperseg"]
+    nperseg = nperseg_from_config(cfg, sfreq)
     coh_threshold = cfg["wiener"]["coherence_threshold"]
     mag_threshold = filter_magnitude_threshold_from_config(cfg)
     overlap_policy = cfg["wiener"].get("overlap_policy", "coherence_weighted")
@@ -393,7 +441,7 @@ def decompose_epoch_with_fusion(
     coherent = np.zeros_like(epoch)
     filters: dict = {}
     skipped: list[str] = []
-    candidates_by_channel: dict[int, list[tuple[str, float, np.ndarray]]] = {}
+    candidates_by_channel: dict[int, list[tuple[str, float, np.ndarray, str]]] = {}
 
     # ── Per-candidate diagnostic tracking ─────────────────────────────────
     _candidate_keys: list[str] = []
@@ -428,7 +476,7 @@ def decompose_epoch_with_fusion(
         pair_key = "-".join(pair)
         _group_gate_keys.append(pair_key)
         try:
-            indices = [ch_names.index(ch) for ch in pair]
+            indices = [_resolve_channel_index(ch_names, ch) for ch in pair]
         except ValueError:
             _group_coherent_gate_open.append(False)
             _group_max_bin_rms_uv.append(float("nan"))
@@ -527,7 +575,7 @@ def decompose_epoch_with_fusion(
 
             pair_filters[ch] = h
             candidates_by_channel.setdefault(global_idx, []).append(
-                (pair_key, score, candidate_coherent)
+                (pair_key, score, candidate_coherent, ch)
             )
 
         if pair_filters:
@@ -557,12 +605,12 @@ def decompose_epoch_with_fusion(
         fused = np.zeros(n_times, dtype=coherent.dtype)
         sources: list[str] = []
         weights_by_source: dict[str, float] = {}
-        for weight, (pair_key, _, candidate_coherent) in zip(weights, ordered):
+        for weight, (pair_key, _, candidate_coherent, cand_ch) in zip(weights, ordered):
             fused = fused + weight * candidate_coherent
             sources.append(pair_key)
             weights_by_source[pair_key] = float(weight)
             if candidate_fusion_weight is not None:
-                key = f"{pair_key}::{ch_names[global_idx]}"
+                key = f"{pair_key}::{cand_ch}"
                 try:
                     candidate_fusion_weight[candidate_keys.index(key)] = float(weight)
                 except ValueError:

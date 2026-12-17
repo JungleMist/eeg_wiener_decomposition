@@ -4,7 +4,7 @@
 This is the ds003478 counterpart of
 ``scripts/26_analyze_tuab_tuep_coherent_psd.py``.  It reuses the existing
 artifact-rejected 20 s raw-epoch cache under ``cache/ecmad_cache/epochs``
-(produced by ``scripts/ECMAD.py``), recomputes the T4 specific/coherent
+(produced by ``scripts/ds003478_ecmad.py``), recomputes the T4 specific/coherent
 branches for the ds003478 phase grid plus pi with the same ECMAD settings,
 and writes an independent result bundle.
 
@@ -603,7 +603,7 @@ def main() -> int:
     if args.limit is not None:
         recordings = recordings.groupby("label", group_keys=False).head(args.limit)
 
-    cfg = load_config(ROOT / "configs" / "ECMAD.yaml")
+    cfg = load_config(ROOT / "configs" / "ds003478_ecmad.yaml")
     cfg["wiener"]["mode"] = "phasegated"
     cfg["wiener"]["coherent_gate_enabled"] = False
     cfg["wiener"]["protected_band_hz"] = None

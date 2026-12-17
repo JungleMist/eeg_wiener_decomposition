@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 from sklearn.model_selection import StratifiedKFold
 from sklearn.preprocessing import StandardScaler
-import ECMAD as pipeline
+import ds003478_ecmad as pipeline
 from eeg_bg.config.settings import load_config
 
 
@@ -73,7 +73,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--config", type=Path, default=Path("configs/ECMAD.yaml"))
+    parser.add_argument("--config", type=Path, default=Path("configs/ds003478_ecmad.yaml"))
     parser.add_argument("--method", choices=["eegnet", "xgboost"], required=True)
     parser.add_argument("--outer-index", type=int, required=True)
     parser.add_argument("--condition", default="all")
@@ -110,7 +110,7 @@ def main():
                 "cache_manifest": hashlib.sha256((args.cache / "recordings.csv").read_bytes()).hexdigest(),
                 "implementation": {
                     name: hashlib.sha256((Path(__file__).parent / name).read_bytes()).hexdigest()
-                    for name in ("run_ds003478_nested_cv.py", "ECMAD.py",
+                    for name in ("run_ds003478_nested_cv.py", "ds003478_ecmad.py",
                                  "23_train_tuep_component_eegnet.py")},
                 "inputs": [
                     [str(file.relative_to(args.cache)), file.stat().st_size, file.stat().st_mtime_ns]

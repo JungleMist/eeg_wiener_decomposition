@@ -310,7 +310,7 @@ class ProcessingEngine:
             "incomplete_tail_samples": int(raw.n_times - len(windows) * n_times),
             "solve_failures": solve_failures,
             "coherent_gate_enabled": bool(
-                cfg["wiener"].get("coherent_gate_enabled", True)
+                cfg["wiener"].get("coherent_gate_enabled", False)
             ),
             "coherent_gate_threshold_uv": float(
                 cfg["wiener"].get("coherent_gate_threshold_uv", 100.0)

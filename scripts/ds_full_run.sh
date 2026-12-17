@@ -6,7 +6,7 @@ export CUDA_VISIBLE_DEVICES=0
 export MPLBACKEND=Agg
 
 # 1. 预处理数据并生成四个相位阈值的 ECMAD 缓存
-python scripts/ECMAD.py prepare \
+python scripts/ds003478_ecmad.py prepare \
   --data-dir /home/sujunhang/Data/ds003478-1.1.0 \
   --output-dir cache/ecmad_cache \
   --workers 16 || exit 1

@@ -62,7 +62,7 @@ def test_cli_writes_26_shap_tables_and_replaces_combined_raw(tmp_path, monkeypat
         "participant_id": ["a", "b"], "label": [0, 1],
         "n_epochs": [1, 1], "split": ["train", "test"],
     }).to_csv(cache / "recordings.csv", index=False)
-    cfg = summary.load_config(summary.p.ROOT / "configs/ECMAD.yaml")
+    cfg = summary.load_config(summary.p.ROOT / "configs/ds003478_ecmad.yaml")
     conditions = list(summary.p.condition_specs(cfg))
     methods = ("eegnet", "xgboost")
     for method in methods:
@@ -90,7 +90,7 @@ def test_cli_writes_26_shap_tables_and_replaces_combined_raw(tmp_path, monkeypat
     monkeypatch.setattr(summary, "summarize_shap", sample_importance)
     monkeypatch.setattr(sys, "argv", [
         "summarize", "--cache", str(cache), "--output", str(output),
-        "--config", str(summary.p.ROOT / "configs/ECMAD.yaml"),
+        "--config", str(summary.p.ROOT / "configs/ds003478_ecmad.yaml"),
     ])
     tables = output / "shap_summary"
     tables.mkdir()

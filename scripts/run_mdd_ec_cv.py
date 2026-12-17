@@ -23,7 +23,7 @@ import pandas as pd
 from scipy.signal import resample_poly
 from sklearn.model_selection import StratifiedKFold, train_test_split
 
-import ECMAD as pipeline
+import ds003478_ecmad as pipeline
 from eeg_bg.config.settings import load_config
 from eeg_bg.features.connectivity import (
     build_connectivity_names, connectivity_features_for_layout,
@@ -566,7 +566,7 @@ def main():
           f"Development: {len(participants) - len(folds[0]['test'])} participants.", flush=True)
     print(f"Phases: {', '.join(phases)} ({len(CONDITIONS)} conditions)", flush=True)
 
-    cfg = load_config(pipeline.ROOT / "configs/ECMAD.yaml")
+    cfg = load_config(pipeline.ROOT / "configs/ds003478_ecmad.yaml")
     cfg["channels"]["standard_19"] = list(CHANNELS)
     cfg["preprocessing"]["target_sfreq"] = MODEL_RATE
     cfg["ds003478"]["eegnet_shap_max_epochs_per_subject"] = None
