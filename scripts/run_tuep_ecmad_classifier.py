@@ -9,15 +9,21 @@ Protocol
   folds.
 * ECMAD classifier: XGBoost on ECMAD specific/coherent components produced by
   the phase-gated channel-group Wiener decomposition (phase gates 0.02, 0.05,
-  0.1 and 1.0 rad).  The phase/branch candidate is selected by pooled
-  out-of-fold validation AUROC, following the packaged ECMAD input-selection
-  protocol.  No protected band, coherent power gate or filter-magnitude cap
+  0.1, 0.3, 0.5, 1.0 and pi rad).  The phase/branch candidate is selected per
+  feature line by pooled out-of-fold validation AUROC, following the packaged
+  ECMAD input-selection protocol.  No protected band, coherent power gate or filter-magnitude cap
   is applied; candidates are admitted by the coherence threshold alone, and
   the MWF baseline follows the same rule.
+* Channels follow the MDD (ds003478) four-group scheme; channels outside the
+  groups never enter a model, and the baselines use the same channels.
+* Two independent feature lines, ``power`` and ``connectivity``, are trained
+  and reported separately and fused with a configurable strategy: fixed equal
+  weights or development-frozen adaptive weights.
 * Baselines: Raw, conventional ICA (FP1/FP2-correlated component removal),
   conventional MWF (one all-channel frequency-mode Wiener group) and xDAWN
-  fitted per ECMAD channel group on the training windows.  All models use the
-  same XGBoost parameters and subject-equal sample weights.
+  fitted per ECMAD channel group (one component per class and group on at
+  most five sampled training windows per recording).  All models use the same
+  XGBoost parameters and subject-equal sample weights.
 * TUEP labels are patient-level (00_epilepsy vs 01_no_epilepsy).  Only
   background EEG is used: seizure-annotated intervals plus a 30-s buffer are
   excluded using the csv_bi annotations, following the repository's TUEP
@@ -43,67 +49,69 @@ from multiprocessing import get_context
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 import time
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import (
-    average_precision_score,
-    balanced_accuracy_score,
-    confusion_matrix,
-    f1_score,
-    precision_score,
-    recall_score,
-    roc_auc_score,
-    roc_curve,
-)
+from sklearn.metrics import roc_auc_score, roc_curve
 from sklearn.model_selection import StratifiedKFold, train_test_split
 from xgboost import XGBClassifier
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from eeg_bg.classifier_protocol import (
+    BRANCHES as MDD_BRANCHES,
+    FUSION_STRATEGIES,
+    MDD_CHANNELS,
+    MDD_GROUPS,
+    MDD_PAIRS,
+    METHODS as MDD_METHODS,
+    PHASES as MDD_PHASES,
+    apply_xdawn,
+    fit_xdawn,
+    line_features,
+    resolve_fusion_config,
+    xdawn_names,
+    xdawn_pairs,
+)
 from eeg_bg.config.settings import load_config
 from eeg_bg.decomposition.ica import apply_ica, fit_ica
-from eeg_bg.decomposition.wiener import CANDIDATE_PROCESSED, decompose_epoch
+from eeg_bg.decomposition.multi_phase import ecmad_overlap_save_epoch_runs, ecmad_overlap_save_multi, mwf_epoch
 from eeg_bg.decomposition.wiener_phasegated import decompose_epoch as decompose_phasegated
-from eeg_bg.features.connectivity import connectivity_features_for_layout
-from eeg_bg.features.extraction import extract_epoch_features_for_layout
-from eeg_bg.input_selection.model import PARAMS, threshold
+from eeg_bg.input_selection.model import PARAMS
 from eeg_bg.io.annotation import extract_bckg_intervals
 from eeg_bg.io.edf_reader import load_edf
-
-ROOT = Path(__file__).resolve().parents[1]
 
 # ---------------------------------------------------------------------------
 # Frozen experiment definition
 # ---------------------------------------------------------------------------
-CHANNELS = (
-    "FP1", "FP2", "F3", "F4", "F7", "F8", "C3", "C4", "T3", "T4", "T5",
-    "T6", "P3", "P4", "O1", "O2", "Fz", "Cz", "Pz",
-)
-# Same channel groups used by the ECMAD classifier.  Their union covers the
-# 19 standard channels exactly.
-CHANNEL_GROUPS = (
-    ("FP1", "FP2", "F7", "F3", "Fz", "F4", "F8"),
-    ("F3", "T3", "C3", "Cz", "T5", "P3"),
-    ("F4", "T4", "C4", "T6", "P4"),
-    ("P3", "P4", "Pz", "O1", "O2"),
-)
-PAIRS = (
-    ("FP1", "FP2"), ("F3", "F4"), ("F7", "F8"), ("C3", "C4"),
-    ("T3", "T4"), ("T5", "T6"), ("P3", "P4"), ("O1", "O2"),
-)
-PHASES = ((0.02, "g0.02"), (0.05, "g0.05"), (0.1, "g0.1"), (1.0, "g1"))
-BRANCHES = ("specific", "coherent", "combo")
+# MDD (ds003478) four-group scheme: the same 19 channels and groups as the
+# ds003478 input-selection experiment.  Only channels in a group enter a model.
+CHANNELS = MDD_CHANNELS
+CHANNEL_GROUPS = MDD_GROUPS
+PAIRS = MDD_PAIRS
+PHASES = MDD_PHASES
+BRANCHES = MDD_BRANCHES
 ECMAD_CANDIDATES = {
     f"ecmad_{tag}_{branch}": (phase, tag, branch)
     for phase, tag in PHASES for branch in BRANCHES
 }
-METHODS = ("raw", "ica", "mwf", "xdawn", "ecmad")
+METHODS = MDD_METHODS
+FAMILIES = ("power", "connectivity")
 
 SFREQ = 125.0
 DURATION_SEC = 1200.0
 EPOCH_SEC = 20.0
 EPOCH_SAMPLES = int(round(SFREQ * EPOCH_SEC))
+ECMAD_EPOCH_SEC = 12.0
+ECMAD_NPERSEG_SEC = 3.0
+ECMAD_NPERSEG = int(round(ECMAD_NPERSEG_SEC * SFREQ))
+ECMAD_FILTER_MAG_THRESHOLD = 50.0
+POWER_NPERSEG = 500
 CONN_NPERSEG = 250
 N_WINDOWS = int(round(DURATION_SEC / EPOCH_SEC))
 ARTIFACT_UV = 200.0
@@ -112,10 +120,8 @@ SEED = 42
 TEST_FRACTION = 0.2
 FOLDS = 5
 ICA_CORR_THRESHOLD = 0.5
-XDAWN_COMPONENTS_PER_CLASS = 1
-XDAWN_REG = 1e-6
 XDAWN_FIT_EPOCHS_PER_RECORDING = 5
-CACHE_VERSION = "tuep-ecmad-classifier-v2"
+CACHE_VERSION = "tuep-ecmad-branch-v1"
 RECORDING_PATTERN = re.compile(r"[A-Za-z0-9]+_s\d+_t\d+")
 
 
@@ -228,9 +234,11 @@ def prepare_config() -> dict:
     cfg["channels"]["channel_groups"] = [list(group) for group in CHANNEL_GROUPS]
     cfg["channels"]["passthrough"] = []
     cfg["wiener"].update(
-        mode="phasegated", nperseg=500, freq_band=[0.5, 40.0],
+        mode="phasegated", nperseg=ECMAD_NPERSEG,
+        nperseg_sec=ECMAD_NPERSEG_SEC, freq_band=[0.5, 40.0],
         coherence_threshold=0.15, coherent_gate_enabled=False,
-        protected_band_hz=None, filter_magnitude_threshold=None,
+        protected_band_hz=None,
+        filter_magnitude_threshold=ECMAD_FILTER_MAG_THRESHOLD,
         overlap_policy="coherence_weighted",
     )
     cfg["ica"].update(
@@ -332,40 +340,23 @@ def window_epochs(data: np.ndarray,
     return np.stack(epochs).astype(np.float32), np.asarray(starts, dtype=np.int64)
 
 
-def _feature_vector(epoch, names, base_pairs, conn_pairs) -> np.ndarray:
-    base = extract_epoch_features_for_layout(
-        epoch, list(names), SFREQ, names, base_pairs,
-        nperseg=500, freq_band=(0.5, 40.0),
-    )
-    connectivity = connectivity_features_for_layout(
-        epoch, list(names), SFREQ, names, conn_pairs, nperseg=CONN_NPERSEG,
-    )
-    return np.concatenate([base, connectivity]).astype(np.float32)
+def features_many(epochs: np.ndarray) -> dict[str, np.ndarray]:
+    """Return the two independent feature lines of one epoch batch."""
+    lines = line_features(np.asarray(epochs, dtype=np.float64), CHANNELS, PAIRS,
+                          SFREQ, POWER_NPERSEG, CONN_NPERSEG)
+    for family, matrix in lines.items():
+        if not np.isfinite(matrix).all():
+            raise ValueError(f"Non-finite {family} features")
+    return lines
 
 
-def features_many(epochs, names, base_pairs, conn_pairs) -> np.ndarray:
-    return np.stack([
-        _feature_vector(epoch, names, base_pairs, conn_pairs) for epoch in epochs
-    ]).astype(np.float32)
-
-
-def _feature_chunk(args):
-    epochs, names, base_pairs, conn_pairs = args
-    return features_many(epochs, names, base_pairs, conn_pairs)
-
-
-def features_parallel(epochs, names, base_pairs, conn_pairs, workers) -> np.ndarray:
-    if workers <= 1 or len(epochs) < 32:
-        return features_many(epochs, names, base_pairs, conn_pairs)
-    chunks = [chunk for chunk in np.array_split(epochs, workers) if len(chunk)]
-    jobs = [(chunk, names, base_pairs, conn_pairs) for chunk in chunks]
-    with ProcessPoolExecutor(max_workers=min(workers, len(jobs))) as pool:
-        parts = list(pool.map(_feature_chunk, jobs))
-    return np.concatenate(parts)
+def add_epoch_features(store: dict, bank: str, epochs: np.ndarray) -> None:
+    for family, matrix in features_many(epochs).items():
+        store[f"{family}_{bank}"] = matrix
 
 
 # ---------------------------------------------------------------------------
-# Baselines: ICA, MWF, xDAWN
+# Baselines: ICA, MWF
 # ---------------------------------------------------------------------------
 def ica_clean(epochs: np.ndarray, cfg: dict) -> tuple[np.ndarray, int]:
     """Conventional FastICA; remove components correlated with the FP1/FP2 proxy."""
@@ -374,9 +365,21 @@ def ica_clean(epochs: np.ndarray, cfg: dict) -> tuple[np.ndarray, int]:
     return clean.astype(np.float32), len(excluded)
 
 
+def ecmad_wiener_config(cfg: dict) -> dict:
+    """Return a config copy configured with ECMAD's 12-s overlap-save epoch."""
+    local = deepcopy(cfg)
+    local["preprocessing"]["epoch_length_sec"] = ECMAD_EPOCH_SEC
+    return local
+
+
 def mwf_clean(epochs: np.ndarray, cfg: dict) -> tuple[np.ndarray, int]:
-    """Conventional MWF: one all-channel frequency-mode Wiener group."""
+    """Conventional MWF: one all-channel frequency-mode Wiener group.
+
+    The per-target leave-one-out systems are solved in one batched LAPACK call;
+    the result matches ``wiener.decompose_epoch`` to machine precision.
+    """
     mwf_cfg = deepcopy(cfg)
+    mwf_cfg["wiener"].pop("nperseg_sec", None)
     mwf_cfg["wiener"].update(
         mode="frequency", nperseg=min(500, EPOCH_SAMPLES),
         freq_band=[0.5, 40.0], coherence_threshold=0.15,
@@ -386,94 +389,18 @@ def mwf_clean(epochs: np.ndarray, cfg: dict) -> tuple[np.ndarray, int]:
     mwf_cfg["channels"]["channel_groups"] = [list(CHANNELS)]
     cleaned, active = [], 0
     for epoch in epochs:
-        result = decompose_epoch(epoch, list(CHANNELS), mwf_cfg)
-        cleaned.append(result.specific)
-        if result.candidate_status is not None:
-            active += int(np.count_nonzero(
-                result.candidate_status == CANDIDATE_PROCESSED))
+        specific, count = mwf_epoch(epoch, mwf_cfg)
+        cleaned.append(specific)
+        active += count
     return np.stack(cleaned).astype(np.float32), active
 
 
 def ecmad_components(epoch: np.ndarray, cfg: dict, phase: float):
     """Return phase-gated ECMAD specific/coherent arrays for one 20-s epoch."""
-    phase_cfg = deepcopy(cfg)
-    phase_cfg["wiener"]["phase_gate_threshold_rad"] = phase
-    result = decompose_phasegated(epoch, list(CHANNELS), phase_cfg)
-    coherent = epoch - result.specific
-    return result.specific.astype(np.float32), coherent.astype(np.float32)
-
-
-def xdawn_names() -> list[str]:
-    return [f"G{group + 1}c{component + 1}"
-            for group in range(len(CHANNEL_GROUPS))
-            for component in range(2 * XDAWN_COMPONENTS_PER_CLASS)]
-
-
-def xdawn_pairs() -> list[tuple[str, str]]:
-    names = xdawn_names()
-    return [(names[left], names[right])
-            for left in range(len(names)) for right in range(left + 1, len(names))]
-
-
-def _xdawn_cov(data: np.ndarray, reg: float = XDAWN_REG) -> np.ndarray:
-    """Regularised covariance with the same shrinkage convention as MNE."""
-    n_channels, n_samples = data.shape
-    covariance = data @ data.T / max(n_samples, 1)
-    mu = np.trace(covariance) / n_channels
-    return (1.0 - reg) * covariance + reg * mu * np.eye(n_channels)
-
-
-def fit_xdawn(epochs: np.ndarray, labels: np.ndarray) -> list[tuple[np.ndarray, list[int]]]:
-    """Fit xDAWN per ECMAD channel group on training windows.
-
-    The generalised eigendecomposition follows MNE's Xdawn algorithm: the
-    signal covariance is estimated from all training samples and the prototype
-    covariance from each class-average ERP.  Each group is fitted for both
-    classes with one component per class, then the two spatial filters are
-    concatenated.
-    """
-    from scipy.linalg import eigh
-
-    signal_cov = _xdawn_cov(epochs.transpose(1, 0, 2).reshape(len(CHANNELS), -1))
-    filters = []
-    for group in CHANNEL_GROUPS:
-        indices = [CHANNELS.index(name) for name in group]
-        n_components = min(XDAWN_COMPONENTS_PER_CLASS, len(indices) - 1)
-        group_signal_cov = signal_cov[np.ix_(indices, indices)]
-        matrices = []
-        for target in (0, 1):
-            class_epochs = epochs[labels == target][:, indices, :]
-            if len(class_epochs) == 0:
-                raise ValueError(f"No class-{target} epochs available for xDAWN")
-            prototype = class_epochs.mean(axis=0)
-            prototype_cov = _xdawn_cov(prototype)
-            try:
-                eigenvalues, eigenvectors = eigh(prototype_cov, group_signal_cov)
-            except np.linalg.LinAlgError:
-                # Deterministic SVD fallback for singular group data.
-                left, _, _ = np.linalg.svd(
-                    class_epochs.transpose(1, 0, 2).reshape(len(indices), -1),
-                    full_matrices=False,
-                )
-                matrices.append(left[:, :n_components].T)
-                continue
-            order = np.argsort(eigenvalues)[::-1]
-            eigenvectors = eigenvectors[:, order]
-            eigenvectors /= np.maximum(
-                np.linalg.norm(eigenvectors, axis=0, keepdims=True), 1e-12)
-            matrices.append(eigenvectors[:, :n_components].T)
-        filters.append((np.vstack(matrices).astype(np.float64), indices))
-    return filters
-
-
-def apply_xdawn(epochs: np.ndarray,
-                filters: list[tuple[np.ndarray, list[int]]]) -> np.ndarray:
-    parts = [
-        np.einsum("fc,nct->nft", matrix, epochs[:, indices, :])
-        for matrix, indices in filters
-    ]
-    return np.concatenate(parts, axis=1)
-
+    spec, coh = ecmad_overlap_save_multi(
+        epoch, list(CHANNELS), ecmad_wiener_config(cfg), {"p": phase}
+    )["p"]
+    return spec.astype(np.float32), coh.astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -517,24 +444,22 @@ def prepare_record(job) -> dict:
     data_uv = read_recording(record["raw_path"], cfg)
     intervals = background_intervals(record, data_uv, cfg)
     raw_epochs, starts = window_epochs(data_uv, intervals)
-    features = {"raw": features_many(raw_epochs, CHANNELS, PAIRS, PAIRS)}
+    features = {}
+    add_epoch_features(features, "raw", raw_epochs)
 
     clean_ica, n_ica = ica_clean(raw_epochs, cfg)
-    features["ica"] = features_many(clean_ica, CHANNELS, PAIRS, PAIRS)
+    add_epoch_features(features, "ica", clean_ica)
 
     clean_mwf, n_mwf = mwf_clean(raw_epochs, cfg)
-    features["mwf"] = features_many(clean_mwf, CHANNELS, PAIRS, PAIRS)
+    add_epoch_features(features, "mwf", clean_mwf)
 
-    for phase, tag in PHASES:
-        specific, coherent = [], []
-        for epoch in raw_epochs:
-            spec, coh = ecmad_components(epoch, cfg, phase)
-            specific.append(spec)
-            coherent.append(coh)
-        features[f"ecmad_{tag}_specific"] = features_many(
-            np.stack(specific), CHANNELS, PAIRS, PAIRS)
-        features[f"ecmad_{tag}_coherent"] = features_many(
-            np.stack(coherent), CHANNELS, PAIRS, PAIRS)
+    gates = {tag: phase for phase, tag in PHASES}
+    ecmad_parts = ecmad_overlap_save_epoch_runs(
+        raw_epochs, starts, EPOCH_SAMPLES, list(CHANNELS), ecmad_wiener_config(cfg), gates
+    )
+    for tag in gates:
+        add_epoch_features(features, f"ecmad_{tag}_specific", ecmad_parts[tag][0])
+        add_epoch_features(features, f"ecmad_{tag}_coherent", ecmad_parts[tag][1])
 
     for name, values in features.items():
         if not np.isfinite(values).all():
@@ -558,11 +483,14 @@ def prepare_record(job) -> dict:
 
 def _worker_init() -> None:
     import mne
+    from threadpoolctl import threadpool_limits
 
     mne.set_log_level("ERROR")
     for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS",
-                     "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
-        os.environ.setdefault(variable, "1")
+                     "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS",
+                     "MNE_NUM_THREADS"):
+        os.environ[variable] = "1"
+    threadpool_limits(limits=1)
 
 
 def cache_is_current(output: Path, recording_id: str) -> bool:
@@ -586,27 +514,21 @@ def refresh_ecmad_record(job) -> dict:
     if len(raw_epochs) != int(payload["n_windows"]):
         raise ValueError(f"Epoch count mismatch for {recording_id}")
     clean_mwf, n_mwf = mwf_clean(raw_epochs, cfg)
-    mwf_features = features_many(clean_mwf, CHANNELS, PAIRS, PAIRS)
-    if not np.isfinite(mwf_features).all():
-        raise ValueError(f"Non-finite mwf features for {recording_id}")
-    payload["mwf"] = mwf_features
+    mwf_features = features_many(clean_mwf)
+    payload["power_mwf"] = mwf_features["power"]
+    payload["connectivity_mwf"] = mwf_features["connectivity"]
     payload["n_mwf_active"] = np.int32(n_mwf)
-    for phase, tag in PHASES:
-        specific, coherent = [], []
-        for epoch in raw_epochs:
-            spec, coh = ecmad_components(epoch, cfg, phase)
-            specific.append(spec)
-            coherent.append(coh)
-        specific_features = features_many(
-            np.stack(specific), CHANNELS, PAIRS, PAIRS)
-        coherent_features = features_many(
-            np.stack(coherent), CHANNELS, PAIRS, PAIRS)
-        if not np.isfinite(specific_features).all():
-            raise ValueError(f"Non-finite specific features for {recording_id}/{tag}")
-        if not np.isfinite(coherent_features).all():
-            raise ValueError(f"Non-finite coherent features for {recording_id}/{tag}")
-        payload[f"ecmad_{tag}_specific"] = specific_features
-        payload[f"ecmad_{tag}_coherent"] = coherent_features
+    starts = payload["starts"]
+    gates = {tag: phase for phase, tag in PHASES}
+    ecmad_parts = ecmad_overlap_save_epoch_runs(
+        raw_epochs, starts, EPOCH_SAMPLES, list(CHANNELS), ecmad_wiener_config(cfg), gates
+    )
+    for tag in gates:
+        specific_features = features_many(ecmad_parts[tag][0])
+        coherent_features = features_many(ecmad_parts[tag][1])
+        for family in FAMILIES:
+            payload[f"{family}_ecmad_{tag}_specific"] = specific_features[family]
+            payload[f"{family}_ecmad_{tag}_coherent"] = coherent_features[family]
     payload["cache_key"] = np.array(CACHE_VERSION)
     save_npz(cache_path, **payload)
     return {"recording_id": recording_id, "status": "refreshed",
@@ -728,16 +650,12 @@ def load_dataset(records: pd.DataFrame, output: Path):
 
 
 
-def matrix_for(candidate: str, data: dict[str, np.ndarray]) -> np.ndarray:
+def matrix_for(candidate: str, data: dict[str, np.ndarray],
+               family: str) -> np.ndarray:
     if candidate in ("raw", "ica", "mwf"):
-        return data[candidate]
+        return data[f"{family}_{candidate}"]
     _, tag, branch = ECMAD_CANDIDATES[candidate]
-    if branch == "specific":
-        return data[f"ecmad_{tag}_specific"]
-    if branch == "coherent":
-        return data[f"ecmad_{tag}_coherent"]
-    return np.concatenate([data[f"ecmad_{tag}_specific"],
-                           data[f"ecmad_{tag}_coherent"]], axis=1)
+    return data[f"{family}_ecmad_{tag}_{branch}"]
 
 
 def fit_model(features: np.ndarray, labels: np.ndarray,
@@ -766,7 +684,11 @@ def subject_predictions(model: XGBClassifier, features: np.ndarray,
     return subject.merge(labels, on="participant_id", validate="one_to_one")
 
 
+# ---------------------------------------------------------------------------
+# xDAWN baseline (per ECMAD channel group)
+# ---------------------------------------------------------------------------
 def recording_index(records: pd.DataFrame, output: Path) -> list[dict]:
+    """One entry per recording with the path of its cached raw windows."""
     return [{"recording_id": record.recording_id,
              "participant_id": record.participant_id,
              "label": int(record.label),
@@ -776,7 +698,7 @@ def recording_index(records: pd.DataFrame, output: Path) -> list[dict]:
 
 def sample_xdawn_epochs(index: list[dict], train_ids: set[str],
                         seed: int) -> tuple[np.ndarray, np.ndarray]:
-    """Load up to XDAWN_FIT_EPOCHS_PER_RECORDING training epochs per recording."""
+    """Load up to XDAWN_FIT_EPOCHS_PER_RECORDING training windows per recording."""
     rng = np.random.default_rng(seed)
     epochs, labels = [], []
     for item in index:
@@ -798,19 +720,27 @@ def _xdawn_feature_job(job):
     path, filters, names, pairs = job
     epochs = np.load(path)
     components = apply_xdawn(epochs, filters)
-    return features_many(components, names, [], pairs)
+    features = line_features(components, names, pairs, SFREQ, POWER_NPERSEG,
+                             CONN_NPERSEG)
+    return features["power"], features["connectivity"]
 
 
-def xdawn_matrix(index: list[dict], filters, names, pairs, workers) -> np.ndarray:
+def xdawn_matrices(index: list[dict], filters, names, pairs,
+                   workers: int) -> dict[str, np.ndarray]:
+    """Extract both feature lines of every window under fold-specific filters."""
     jobs = [(item["path"], filters, names, pairs) for item in index]
     if workers <= 1:
         blocks = [_xdawn_feature_job(job) for job in jobs]
     else:
+        # Spawn keeps each worker's heap small: the parent already holds every
+        # feature matrix, and a fork would copy that heap once per worker
+        # (the TUAB parent is ~6 GB, so 32 forked workers exhaust memory).
         with ProcessPoolExecutor(
-                max_workers=workers, mp_context=get_context("fork"),
+                max_workers=workers, mp_context=get_context("spawn"),
                 initializer=_worker_init) as pool:
             blocks = list(pool.map(_xdawn_feature_job, jobs, chunksize=4))
-    return np.concatenate(blocks)
+    return {"power": np.concatenate([block[0] for block in blocks]),
+            "connectivity": np.concatenate([block[1] for block in blocks])}
 
 
 def run_training(records: pd.DataFrame, output: Path, folds: list[dict],
@@ -821,94 +751,101 @@ def run_training(records: pd.DataFrame, output: Path, folds: list[dict],
     mne.set_log_level("ERROR")
     (output / "summary").mkdir(parents=True, exist_ok=True)
     rows, data = load_dataset(records, output)
-    candidates = ["raw", "ica", "mwf", *ECMAD_CANDIDATES]
-    matrices = {candidate: matrix_for(candidate, data)
-                for candidate in candidates}
+    families = list(FAMILIES)
+    cached = [method for method in METHODS[:-1] if method != "xdawn"]
+    candidates = [*cached, *ECMAD_CANDIDATES]
+    matrices = {(family, candidate): matrix_for(candidate, data, family)
+                for family in families for candidate in candidates}
+    n_features = {(family, candidate): int(matrices[family, candidate].shape[1])
+                  for family in families for candidate in candidates}
     index = recording_index(records, output)
-    names = xdawn_names()
-    pairs = xdawn_pairs()
+    print(f"Windows: {len(rows)}; subjects: {rows.participant_id.nunique()}; "
+          f"power {n_features['power', 'raw']} / connectivity "
+          f"{n_features['connectivity', 'raw']} Raw features", flush=True)
 
-    validation = {candidate: [] for candidate in [*candidates, "xdawn"]}
-    testing = {candidate: [] for candidate in [*candidates, "xdawn"]}
+    validation_rows, test_rows = [], []
     started = time.time()
     for fold in folds:
         fold_index = fold["fold"]
-        train_mask = rows.participant_id.isin(fold["train"]).to_numpy()
-        validation_mask = rows.participant_id.isin(
-            fold["validation"]).to_numpy()
-        test_mask = rows.participant_id.isin(fold["test"]).to_numpy()
-        train_weights = rows.weight.to_numpy()[train_mask]
-        train_weights = train_weights / train_weights.mean()
-        train_labels = rows.label.to_numpy()[train_mask]
-
-        for candidate in candidates:
-            features = matrices[candidate]
-            model = fit_model(features[train_mask], train_labels,
-                              train_weights, smoke, threads)
-            validation[candidate].append(subject_predictions(
-                model, features[validation_mask], rows[validation_mask]
-            ).assign(fold=fold_index))
-            testing[candidate].append(subject_predictions(
-                model, features[test_mask], rows[test_mask]
-            ).assign(fold=fold_index))
-
-        # xDAWN: filters are fold-specific and fit on training labels only.
+        train = rows.participant_id.isin(fold["train"]).to_numpy()
+        validation = rows.participant_id.isin(fold["validation"]).to_numpy()
+        test = rows.participant_id.isin(fold["test"]).to_numpy()
+        train_ids, validation_ids = set(fold["train"]), set(fold["validation"])
+        if train_ids & validation_ids or (train_ids | validation_ids) & set(fold["test"]):
+            raise ValueError("Training, validation and test subjects must be disjoint")
+        weights = rows.weight.to_numpy()[train]
+        weights = weights / weights.mean()
+        labels = rows.label.to_numpy()[train]
+        for family in families:
+            for candidate in candidates:
+                features = matrices[family, candidate]
+                model = fit_model(features[train], labels, weights, smoke, threads)
+                for mask, sink in ((validation, validation_rows), (test, test_rows)):
+                    sink.append(subject_predictions(model, features[mask], rows[mask])
+                                .assign(family=family, candidate=candidate,
+                                        fold=fold_index))
+        # xDAWN: filters are fold-specific and fitted on training windows only.
         fit_epochs, fit_labels = sample_xdawn_epochs(
             index, set(fold["train"]), SEED + fold_index)
-        filters = fit_xdawn(fit_epochs, fit_labels)
+        filters = fit_xdawn(fit_epochs, fit_labels, list(CHANNELS),
+                            list(CHANNEL_GROUPS))
         del fit_epochs
-        component_features = xdawn_matrix(index, filters, names, pairs, workers)
-        if len(component_features) != len(rows):
-            raise ValueError("xDAWN feature rows do not align")
-        model = fit_model(component_features[train_mask], train_labels,
-                          train_weights, smoke, threads)
-        validation["xdawn"].append(subject_predictions(
-            model, component_features[validation_mask], rows[validation_mask]
-        ).assign(fold=fold_index))
-        testing["xdawn"].append(subject_predictions(
-            model, component_features[test_mask], rows[test_mask]
-        ).assign(fold=fold_index))
-        del component_features
+        components = xdawn_matrices(index, filters, xdawn_names(CHANNEL_GROUPS),
+                                    xdawn_pairs(CHANNEL_GROUPS), workers)
+        for family in families:
+            features = components[family]
+            if len(features) != len(rows):
+                raise ValueError("xDAWN feature rows do not align")
+            n_features[family, "xdawn"] = int(features.shape[1])
+            model = fit_model(features[train], labels, weights, smoke, threads)
+            for mask, sink in ((validation, validation_rows), (test, test_rows)):
+                sink.append(subject_predictions(model, features[mask], rows[mask])
+                            .assign(family=family, candidate="xdawn",
+                                    fold=fold_index))
+        del components
         print(f"Fold {fold_index}/{len(folds)} complete "
               f"({time.time() - started:.0f}s)", flush=True)
 
-
+    validation_frame = pd.concat(validation_rows, ignore_index=True)
+    testing_frame = pd.concat(test_rows, ignore_index=True)
     (output / "predictions").mkdir(parents=True, exist_ok=True)
-    validation_frame = pd.concat([
-        frame.assign(candidate=candidate)
-        for candidate, frames in validation.items() for frame in frames
-    ], ignore_index=True)
-    testing_frame = pd.concat([
-        frame.assign(candidate=candidate)
-        for candidate, frames in testing.items() for frame in frames
-    ], ignore_index=True)
     validation_frame.to_csv(output / "predictions" / "validation_oof.csv",
                             index=False)
     testing_frame.to_csv(output / "predictions" / "test_folds.csv", index=False)
 
-    selection_rows = []
-    for candidate in ECMAD_CANDIDATES:
-        oof = validation_frame[validation_frame.candidate.eq(candidate)]
-        oof = oof.groupby("participant_id", as_index=False).agg(
-            label=("label", "first"), pred_proba=("pred_proba", "mean"))
-        oof_auc = roc_auc_score(oof.label, oof.pred_proba)
-        test = testing_frame[testing_frame.candidate.eq(candidate)]
-        test = test.groupby("participant_id", as_index=False).agg(
-            label=("label", "first"), pred_proba=("pred_proba", "mean"))
-        test_auc = roc_auc_score(test.label, test.pred_proba)
-        phase, tag, branch = ECMAD_CANDIDATES[candidate]
-        selection_rows.append({
-            "candidate": candidate, "phase_tag": tag, "phase_rad": phase,
-            "branch": branch, "n_features": matrices[candidate].shape[1],
-            "oof_auroc": float(oof_auc), "test_ensemble_auroc": float(test_auc),
-        })
+    selection_rows, selected = [], {}
+    for family in families:
+        scores = {}
+        for candidate in ECMAD_CANDIDATES:
+            oof = validation_frame[(validation_frame.family.eq(family))
+                                   & (validation_frame.candidate.eq(candidate))]
+            oof = oof.groupby("participant_id", as_index=False).agg(
+                label=("label", "first"), pred_proba=("pred_proba", "mean"))
+            scores[candidate] = float(roc_auc_score(oof.label, oof.pred_proba))
+        best = max(scores.values())
+        winner = next(name for name in ECMAD_CANDIDATES
+                      if best - scores[name] <= 1e-6)
+        selected[family] = winner
+        for candidate in ECMAD_CANDIDATES:
+            phase, tag, branch = ECMAD_CANDIDATES[candidate]
+            test = testing_frame[(testing_frame.family.eq(family))
+                                 & (testing_frame.candidate.eq(candidate))]
+            test = test.groupby("participant_id", as_index=False).agg(
+                label=("label", "first"), pred_proba=("pred_proba", "mean"))
+            selection_rows.append({
+                "family": family, "candidate": candidate,
+                "phase_rad": float(phase), "phase_tag": tag, "branch": branch,
+                "n_features": n_features[family, candidate],
+                "oof_auroc": scores[candidate],
+                "test_ensemble_auroc": float(roc_auc_score(test.label, test.pred_proba)),
+                "selected": candidate == winner,
+            })
     selection_table = pd.DataFrame(selection_rows).sort_values(
-        "oof_auroc", ascending=False).reset_index(drop=True)
-    selected = selection_table.iloc[0].candidate
-    selection_table.to_csv(output / "summary" / "ecmad_candidates.csv",
+        ["family", "oof_auroc"], ascending=[True, False]).reset_index(drop=True)
+    selection_table.to_csv(output / "summary" / "ecmad_candidates_by_line.csv",
                            index=False)
-    save_json(output / "summary" / "state.json", {
-        "selected_ecmad": str(selected),
+    state = {
+        "selected": selected,
         "candidates": list(ECMAD_CANDIDATES),
         "data_root": str(data_root),
         "n_windows": int(len(rows)),
@@ -917,51 +854,21 @@ def run_training(records: pd.DataFrame, output: Path, folds: list[dict],
                                  set(folds[0]["validation"]))),
         "n_test": int(len(folds[0]["test"])),
         "folds": len(folds),
-    })
-    print(f"Selected ECMAD candidate: {selected} "
-          f"(OOF AUROC {selection_table.iloc[0].oof_auroc:.4f})", flush=True)
-
-    # Build the five-method test ensemble.
-    ensemble = {}
-    for method in METHODS:
-        candidate = selected if method == "ecmad" else method
-        frame = testing_frame[testing_frame.candidate.eq(candidate)]
-        frame = frame.groupby("participant_id", as_index=False).agg(
-            label=("label", "first"), pred_proba=("pred_proba", "mean"))
-        ensemble[method] = frame.set_index("participant_id").pred_proba
-    labels = testing_frame[["participant_id", "label"]].drop_duplicates() \
-        .set_index("participant_id").label
-    ensemble_frame = pd.DataFrame(ensemble).join(labels).reset_index()
-    ensemble_frame.to_csv(output / "predictions" / "test_ensemble.csv",
-                          index=False)
-
-
-# ---------------------------------------------------------------------------
-# Summary statistics
-# ---------------------------------------------------------------------------
-def metrics_at(labels: np.ndarray, probability: np.ndarray,
-               cut: float) -> dict:
-    prediction = (probability >= cut).astype(int)
-    tn, fp, fn, tp = confusion_matrix(labels, prediction,
-                                      labels=[0, 1]).ravel()
-    specificity = tn / (tn + fp) if (tn + fp) else float("nan")
-    return {
-        "auroc": float(roc_auc_score(labels, probability)),
-        "auprc": float(average_precision_score(labels, probability)),
-        "f1": float(f1_score(labels, prediction, zero_division=0)),
-        "precision": float(precision_score(labels, prediction, zero_division=0)),
-        "sensitivity": float(recall_score(labels, prediction, zero_division=0)),
-        "specificity": float(specificity),
-        "balanced_accuracy": float(balanced_accuracy_score(labels, prediction)),
-        "accuracy": float((prediction == labels).mean()),
-        "threshold": float(cut),
-        "tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp),
+        "n_features": {
+            family: {**{method: n_features[family, method]
+                        for method in METHODS[:-1]},
+                     "ecmad": n_features[family, selected[family]]}
+            for family in families},
     }
+    save_json(output / "summary" / "state.json", state)
+    print(f"Selected ECMAD candidates: {selected}", flush=True)
 
 
-def bootstrap_auc(labels: np.ndarray, probability: np.ndarray,
-                  n_boot: int = 2000) -> tuple[float, float]:
+def bootstrap_auc(labels, probability, n_boot: int = 2000):
+    """Class-stratified bootstrap 95% interval of AUROC."""
     rng = np.random.default_rng(SEED)
+    labels = np.asarray(labels, dtype=int)
+    probability = np.asarray(probability, dtype=float)
     positive = np.flatnonzero(labels == 1)
     negative = np.flatnonzero(labels == 0)
     values = np.empty(n_boot)
@@ -972,348 +879,322 @@ def bootstrap_auc(labels: np.ndarray, probability: np.ndarray,
     return float(np.quantile(values, 0.025)), float(np.quantile(values, 0.975))
 
 
-def paired_bootstrap(labels: np.ndarray, probabilities: dict[str, np.ndarray],
-                     reference: str, n_boot: int = 2000) -> pd.DataFrame:
-    rng = np.random.default_rng(SEED)
-    positive = np.flatnonzero(labels == 1)
-    negative = np.flatnonzero(labels == 0)
-    methods = list(probabilities)
-    deltas = {method: np.empty(n_boot) for method in methods if method != reference}
-    for index in range(n_boot):
-        sample = np.r_[rng.choice(positive, len(positive), replace=True),
-                       rng.choice(negative, len(negative), replace=True)]
-        sampled_labels = labels[sample]
-        aucs = {method: roc_auc_score(sampled_labels,
-                                      probabilities[method][sample])
-                for method in methods}
-        for method in deltas:
-            deltas[method][index] = aucs[reference] - aucs[method]
-    rows = []
-    for method, values in deltas.items():
-        low, high = np.quantile(values, [0.025, 0.975])
-        p_value = 2 * min((values <= 0).mean(), (values >= 0).mean())
-        rows.append({
-            "reference": reference, "method": method,
-            "delta_auroc": float(values.mean()),
-            "ci95_low": float(low), "ci95_high": float(high),
-            "p_value": float(min(1.0, p_value)),
-        })
-    table = pd.DataFrame(rows)
-    order = np.argsort(table.p_value.to_numpy())
-    adjusted = np.ones(len(table))
-    running = 0.0
-    for rank, position in enumerate(order):
-        running = max(running, table.p_value.iloc[position] * (len(table) - rank))
-        adjusted[position] = min(1.0, running)
-    table["p_holm"] = adjusted
-    return table
-
-
 def summarize(output: Path) -> None:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from sklearn.metrics import roc_curve
+
+    from eeg_bg import classifier_analysis as ca
 
     summary = output / "summary"
     figures = output / "figures"
-    summary.mkdir(parents=True, exist_ok=True)
     figures.mkdir(parents=True, exist_ok=True)
     state = json.loads((summary / "state.json").read_text())
-    validation = pd.read_csv(output / "predictions" / "validation_oof.csv")
-    testing = pd.read_csv(output / "predictions" / "test_folds.csv")
-    ensemble = pd.read_csv(output / "predictions" / "test_ensemble.csv")
-    selected = state["selected_ecmad"]
+    config = json.loads((output / "run_config.json").read_text())
+    fusion_config = config.get("fusion") or {
+        "strategy": "gated_power_law", "tau": 0.1, "gamma": 2.0}
+    results, metrics = ca.analyse_run(output)
+    fusion, fusion_predictions = ca.analyse_fusion(
+        results, strategy=fusion_config["strategy"],
+        tau=float(fusion_config.get("tau", 0.1)),
+        gamma=float(fusion_config.get("gamma", 2.0)))
+    reference_labels = results[ca.FAMILIES[0]]["labels"]
+    fusion_ci = {}
+    for method in ca.METHODS:
+        fusion_ci[method] = bootstrap_auc(
+            reference_labels, fusion_predictions[method].to_numpy())
+    fusion["auroc_ci95_low"] = fusion.method.map(lambda name: fusion_ci[name][0])
+    fusion["auroc_ci95_high"] = fusion.method.map(lambda name: fusion_ci[name][1])
+    ca.write_core_tables(output, results, metrics, fusion, fusion_predictions)
+    candidates = pd.read_csv(summary / "ecmad_candidates_by_line.csv")
 
-    # Thresholds are frozen from pooled development OOF predictions.
-    thresholds, oof_frames = {}, {}
-    for method in METHODS:
-        candidate = selected if method == "ecmad" else method
-        frame = validation[validation.candidate.eq(candidate)]
-        frame = frame.groupby("participant_id", as_index=False).agg(
-            label=("label", "first"), pred_proba=("pred_proba", "mean"))
-        thresholds[method] = threshold(frame.label.to_numpy(),
-                                       frame.pred_proba.to_numpy())
-        oof_frames[method] = frame
-    oof_auc = {method: float(roc_auc_score(frame.label, frame.pred_proba))
-               for method, frame in oof_frames.items()}
-    pd.concat([frame.assign(method=method)
-               for method, frame in oof_frames.items()], ignore_index=True) \
-        .to_csv(summary / "validation_oof_methods.csv", index=False)
-
-    test_labels = ensemble.label.to_numpy()
-    test_probabilities = {method: ensemble[method].to_numpy()
-                          for method in METHODS}
-    rows = []
-    for method in METHODS:
-        metrics = metrics_at(test_labels, test_probabilities[method],
-                             thresholds[method])
-        low, high = bootstrap_auc(test_labels, test_probabilities[method])
-        rows.append({"method": method, "n_subjects": len(ensemble),
-                     "positives": int(test_labels.sum()),
-                     "oof_auroc": oof_auc[method],
-                     "auroc_ci95_low": low, "auroc_ci95_high": high,
-                     **metrics})
-    metrics_table = pd.DataFrame(rows)
-    metrics_table.to_csv(summary / "metrics.csv", index=False)
-
-    # Per-fold test metrics at each fold's own validation threshold.
-    fold_rows = []
-    for method in METHODS:
-        candidate = selected if method == "ecmad" else method
-        for fold, group in validation[validation.candidate.eq(candidate)] \
-                .groupby("fold"):
-            cut = threshold(group.label.to_numpy(),
-                            group.pred_proba.to_numpy())
-            test = testing[(testing.candidate.eq(candidate)) &
-                           (testing.fold.eq(fold))]
-            fold_rows.append({"method": method, "fold": int(fold),
-                              **metrics_at(test.label.to_numpy(),
-                                           test.pred_proba.to_numpy(), cut)})
-    fold_table = pd.DataFrame(fold_rows)
-    fold_table.to_csv(summary / "fold_metrics.csv", index=False)
-
-    # Paired bootstrap contrasts against ECMAD on the locked test set.
-    contrasts = paired_bootstrap(test_labels, test_probabilities, "ecmad")
-    contrasts.to_csv(summary / "paired_contrasts.csv", index=False)
-
-    # Candidate table with thresholds is already saved during training.
-    candidate_table = pd.read_csv(summary / "ecmad_candidates.csv")
-
-    # ---- Figures -----------------------------------------------------------
-    plt.rcParams.update({"font.size": 9, "axes.spines.top": False,
-                         "axes.spines.right": False})
-    fig, axis = plt.subplots(figsize=(5.2, 4.6))
     colors = {"raw": "#6b7280", "ica": "#2563eb", "mwf": "#059669",
               "xdawn": "#d97706", "ecmad": "#dc2626"}
-    for method in METHODS:
-        fpr, tpr, _ = roc_curve(test_labels, test_probabilities[method])
-        auc = metrics_table.set_index("method").loc[method, "auroc"]
+    display = {"raw": "Raw", "ica": "ICA", "mwf": "MWF", "xdawn": "xDAWN",
+               "ecmad": "ECMAD"}
+    plt.rcParams.update({"font.size": 9, "axes.spines.top": False,
+                         "axes.spines.right": False})
+
+    for family in ca.FAMILIES:
+        result = results[family]
+        fig, axis = plt.subplots(figsize=(5.2, 4.6))
+        for method in ca.METHODS:
+            fpr, tpr, _ = roc_curve(result["labels"],
+                                    result["probabilities"][method])
+            auc = result["test"].set_index("method").loc[method, "auroc"]
+            axis.plot(fpr, tpr, color=colors[method], lw=1.8,
+                      label=f"{display[method]} ({auc:.3f})")
+        axis.plot([0, 1], [0, 1], color="#9ca3af", lw=0.8, ls="--")
+        axis.set_xlabel("False positive rate")
+        axis.set_ylabel("True positive rate")
+        axis.set_title(f"TUEP {family} line (locked test set)")
+        axis.legend(frameon=False, fontsize=8)
+        fig.tight_layout()
+        fig.savefig(figures / f"roc_{family}.png", dpi=200)
+        plt.close(fig)
+
+    fig, axis = plt.subplots(figsize=(5.2, 4.6))
+    reference = results[ca.FAMILIES[0]]
+    for method in ca.METHODS:
+        fpr, tpr, _ = roc_curve(reference["labels"],
+                                fusion_predictions[method])
+        auc = fusion.set_index("method").loc[method, "auroc"]
         axis.plot(fpr, tpr, color=colors[method], lw=1.8,
-                  label=f"{method} ({auc:.3f})")
+                  label=f"{display[method]} ({auc:.3f})")
     axis.plot([0, 1], [0, 1], color="#9ca3af", lw=0.8, ls="--")
     axis.set_xlabel("False positive rate")
     axis.set_ylabel("True positive rate")
-    axis.set_title("TUEP epilepsy vs control (locked test set)")
+    axis.set_title("TUEP fused lines (locked test set)")
     axis.legend(frameon=False, fontsize=8)
     fig.tight_layout()
-    fig.savefig(figures / "roc_test.png", dpi=200)
+    fig.savefig(figures / "roc_fusion.png", dpi=200)
     plt.close(fig)
 
-    fig, axis = plt.subplots(figsize=(5.6, 3.8))
-    order = list(METHODS)
-    values = metrics_table.set_index("method").loc[order]
-    axis.bar(range(len(order)), values.auroc,
-             color=[colors[method] for method in order], width=0.65)
-    axis.errorbar(range(len(order)), values.auroc,
-                  yerr=[values.auroc - values.auroc_ci95_low,
-                        values.auroc_ci95_high - values.auroc],
-                  fmt="none", ecolor="#111827", capsize=3, lw=1)
-    axis.set_xticks(range(len(order)), order)
-    axis.set_ylabel("AUROC (95% bootstrap CI)")
-    axis.set_ylim(0.4, 1.0)
+    fig, axis = plt.subplots(figsize=(6.4, 3.8))
+    positions = np.arange(len(ca.METHODS))
+    width = 0.26
+    for offset, family in enumerate(ca.FAMILIES):
+        values = results[family]["test"].set_index("method").loc[list(ca.METHODS)]
+        axis.bar(positions + (offset - 1) * width, values.auroc, width=width,
+                 color=[colors[method] for method in ca.METHODS],
+                 edgecolor="white", alpha=0.95 if offset else 0.65,
+                 label=f"{family} line")
+    fusion_values = fusion.set_index("method").loc[list(ca.METHODS)]
+    axis.bar(positions + width, fusion_values.auroc, width=width,
+             color=[colors[method] for method in ca.METHODS], hatch="//",
+             edgecolor="white", label="fusion")
     axis.axhline(0.5, color="#9ca3af", lw=0.8, ls="--")
+    axis.set_xticks(positions, [display[method] for method in ca.METHODS])
+    axis.set_ylabel("AUROC")
+    axis.set_ylim(0.4, 1.0)
+    axis.legend(frameon=False, fontsize=7, ncol=2)
     fig.tight_layout()
-    fig.savefig(figures / "auroc_ci.png", dpi=200)
+    fig.savefig(figures / "auroc_by_line.png", dpi=200)
     plt.close(fig)
 
-    heat = candidate_table.pivot(index="phase_tag", columns="branch",
-                                 values="oof_auroc")
-    heat = heat.reindex([tag for _, tag in PHASES])
-    fig, axis = plt.subplots(figsize=(4.8, 3.6))
-    image = axis.imshow(heat.to_numpy(), cmap="viridis", vmin=0.5, vmax=1.0,
-                        aspect="auto")
-    axis.set_xticks(range(heat.shape[1]), heat.columns)
-    axis.set_yticks(range(heat.shape[0]), heat.index)
-    for row in range(heat.shape[0]):
-        for column in range(heat.shape[1]):
-            axis.text(column, row, f"{heat.iloc[row, column]:.3f}",
-                      ha="center", va="center", color="white", fontsize=8)
-    axis.set_title("ECMAD candidate OOF AUROC")
-    fig.colorbar(image, ax=axis, fraction=0.046, pad=0.04)
-    fig.tight_layout()
-    fig.savefig(figures / "ecmad_candidates.png", dpi=200)
-    plt.close(fig)
+    for family in ca.FAMILIES:
+        pivot = candidates[candidates.family.eq(family)].pivot(
+            index="phase_tag", columns="branch", values="oof_auroc")
+        pivot = pivot.reindex(index=[tag for _, tag in PHASES],
+                              columns=list(BRANCHES))
+        fig, axis = plt.subplots(figsize=(4.2, 4.2))
+        image = axis.imshow(pivot.to_numpy(dtype=float), cmap="viridis",
+                            aspect="auto")
+        axis.set_xticks(np.arange(pivot.shape[1]), pivot.columns)
+        axis.set_yticks(np.arange(pivot.shape[0]), pivot.index)
+        axis.set_title(f"{family} line: OOF AUROC")
+        for row in range(pivot.shape[0]):
+            for column in range(pivot.shape[1]):
+                axis.text(column, row, fmt(pivot.iat[row, column], 3),
+                          ha="center", va="center", color="white", fontsize=8)
+        fig.colorbar(image, ax=axis, fraction=0.046, pad=0.04)
+        fig.tight_layout()
+        fig.savefig(figures / f"ecmad_candidates_{family}.png", dpi=200)
+        plt.close(fig)
 
     # ---- Report ------------------------------------------------------------
-    counts = ensemble.label.value_counts().sort_index()
-    n_test_actual = len(ensemble)
-    n_development_actual = validation.participant_id.nunique()
-    method_labels = {
+    ensemble = results[ca.FAMILIES[0]]
+    n_test = len(ensemble["test_ids"])
+    n_dev = len(ensemble["dev_ids"])
+    counts = pd.Series(ensemble["labels"]).value_counts().sort_index()
+    metric_labels = {
         "raw": "Raw", "ica": "常规 ICA", "mwf": "常规 MWF",
-        "xdawn": "xDAWN（同 ECMAD 分组）", "ecmad": "ECMAD（自动选择）",
+        "xdawn": "xDAWN（同 ECMAD 分组）",
+        "ecmad": "ECMAD（自动选择）",
     }
-    table = metrics_table.copy()
-    for column in ("oof_auroc", "auroc", "auprc", "balanced_accuracy",
-                   "sensitivity", "specificity", "f1", "accuracy"):
-        if column in table:
-            table[column] = table[column].map(lambda value: fmt(value))
-    table["auroc (95% CI)"] = [
-        f"{fmt(row.auroc)} [{fmt(row.auroc_ci95_low)}, {fmt(row.auroc_ci95_high)}]"
-        for row in metrics_table.itertuples()
-    ]
-    table["method"] = table.method.map(method_labels)
-    table = table[["method", "n_subjects", "positives", "oof_auroc",
-                   "auroc (95% CI)", "auprc", "balanced_accuracy",
-                   "sensitivity", "specificity", "f1", "accuracy"]]
-    table.columns = ["模型", "受试者", "阳性", "开发集 OOF AUROC", "AUROC [95% CI]",
-                     "AUPRC", "平衡准确率", "灵敏度", "特异度", "F1", "准确率"]
+    method_table = metrics.copy()
+    method_table["method"] = method_table.method.map(metric_labels)
+    method_table["line"] = method_table.line.map(
+        {"power": "power", "connectivity": "connectivity"})
+    method_table["auroc [95% CI]"] = method_table.apply(
+        lambda row: f"{fmt(row.test_auroc)} [{fmt(row.test_auroc_ci95_low)}, "
+                    f"{fmt(row.test_auroc_ci95_high)}]", axis=1)
+    method_table = method_table[
+        ["line", "method", "n_features", "dev_oof_auroc", "auroc [95% CI]",
+         "test_auprc", "test_balanced_accuracy", "test_sensitivity",
+         "test_specificity", "test_f1", "test_accuracy"]]
+    method_table.columns = ["特征线", "模型", "特征数", "开发集 OOF AUROC",
+                            "测试 AUROC [95% CI]", "AUPRC", "平衡准确率",
+                            "灵敏度", "特异度", "F1", "准确率"]
+    for column in ("开发集 OOF AUROC", "AUPRC", "平衡准确率", "灵敏度",
+                   "特异度", "F1", "准确率"):
+        method_table[column] = method_table[column].map(fmt)
 
-    candidate_display = candidate_table.copy()
+    fusion_table = fusion.copy()
+    fusion_table["method"] = fusion_table.method.map(metric_labels)
+    fusion_table["weights"] = fusion_table.apply(
+        lambda row: f"{row.power:.2f} / {row.connectivity:.2f}", axis=1)
+    fusion_table["auroc [95% CI]"] = fusion_table.apply(
+        lambda row: f"{fmt(row.auroc)} [{fmt(row.auroc_ci95_low)}, "
+                    f"{fmt(row.auroc_ci95_high)}]", axis=1)
+    fusion_table = fusion_table[
+        ["method", "weights", "equal_test_auroc", "auroc [95% CI]",
+         "auprc", "balanced_accuracy", "sensitivity", "specificity", "f1",
+         "accuracy"]]
+    fusion_table.columns = ["模型", "power/conn 权重", "等权 AUROC",
+                            "AUROC [95% CI]", "AUPRC", "平衡准确率",
+                            "灵敏度", "特异度", "F1", "准确率"]
+    for column in ("等权 AUROC", "AUPRC", "平衡准确率", "灵敏度", "特异度",
+                   "F1", "准确率"):
+        fusion_table[column] = fusion_table[column].map(fmt)
+
+    contrasts = pd.read_csv(summary / "paired_contrasts_by_line.csv")
+    contrasts_display = contrasts[contrasts.metric.eq("auroc")].copy()
+    contrasts_display["line"] = contrasts_display.line.map(
+        {"power": "power", "connectivity": "connectivity"})
+    contrasts_display["method"] = contrasts_display.method.map(metric_labels)
+    for column in ("delta", "ci95_low", "ci95_high", "p", "p_holm"):
+        contrasts_display[column] = contrasts_display[column].map(fmt)
+    contrasts_display = contrasts_display[
+        ["line", "method", "delta", "ci95_low", "ci95_high", "p", "p_holm"]]
+    contrasts_display.columns = ["特征线", "对比基线", "ΔAUROC", "95% CI 下限",
+                                 "95% CI 上限", "p", "Holm p"]
+
+    fusion_contrasts = pd.read_csv(summary / "analysis" / "fusion_contrasts.csv") \
+        if (summary / "analysis" / "fusion_contrasts.csv").is_file() else None
+    if fusion_contrasts is None:
+        from eeg_bg.input_selection.statistics import paired_subject_bootstrap
+        rows = []
+        labels = reference["labels"]
+        for baseline in ca.BASELINES:
+            paired = paired_subject_bootstrap(
+                labels, fusion_predictions["ecmad"].to_numpy(),
+                fusion_predictions[baseline].to_numpy(),
+                np.arange(len(labels)), n_boot=2000, seed=SEED, strata=labels)
+            rows.append({"baseline": baseline,
+                         "delta": paired.delta, "ci95_low": paired.ci_low,
+                         "ci95_high": paired.ci_high, "p": paired.p_value})
+        fusion_contrasts = pd.DataFrame(rows)
+        fusion_contrasts["p_holm"] = ca.holm(fusion_contrasts.p.to_numpy())
+        (summary / "analysis").mkdir(parents=True, exist_ok=True)
+        fusion_contrasts.to_csv(summary / "analysis" / "fusion_contrasts.csv",
+                                index=False)
+    if "p_holm" not in fusion_contrasts:
+        fusion_contrasts["p_holm"] = ca.holm(fusion_contrasts.p.to_numpy())
+    fusion_contrasts["baseline"] = fusion_contrasts.baseline.map(metric_labels)
+    for column in ("delta", "ci95_low", "ci95_high", "p", "p_holm"):
+        fusion_contrasts[column] = fusion_contrasts[column].map(fmt)
+    fusion_contrast_table = md_table(fusion_contrasts.rename(columns={
+        "baseline": "对比基线", "delta": "ΔAUROC", "ci95_low": "95% CI 下限",
+        "ci95_high": "95% CI 上限", "p": "p", "p_holm": "Holm p"}))
+
+    candidate_display = candidates.copy()
     candidate_display["phase_rad"] = candidate_display.phase_rad.map(
-        lambda value: "3.1 (≈π)" if abs(value - 3.1) < 1e-9 else f"{value:g}")
+        lambda value: f"{value:g}")
+    candidate_display = candidate_display[
+        ["family", "phase_rad", "branch", "n_features", "oof_auroc",
+         "test_ensemble_auroc", "selected"]]
     for column in ("oof_auroc", "test_ensemble_auroc"):
         candidate_display[column] = candidate_display[column].map(fmt)
-    candidate_display = candidate_display[
-        ["phase_rad", "branch", "n_features", "oof_auroc",
-         "test_ensemble_auroc"]]
-    candidate_display.columns = ["相位门 (rad)", "分支", "特征数",
-                                 "开发集 OOF AUROC", "测试集集成 AUROC"]
+    candidate_display.columns = ["特征线", "相位门 (rad)", "分支", "特征数",
+                                 "开发集 OOF AUROC", "测试集集成 AUROC",
+                                 "选中"]
 
-    fold_display = fold_table.groupby("method").agg(
-        folds=("fold", "nunique"),
-        auroc_mean=("auroc", "mean"), auroc_sd=("auroc", "std"),
-        ba_mean=("balanced_accuracy", "mean"),
-        ba_sd=("balanced_accuracy", "std"),
-    ).reindex(METHODS).reset_index()
-    fold_display["method"] = fold_display.method.map(method_labels)
+    fold_stability = pd.read_csv(summary / "fold_metrics_by_line.csv")
+    fold_stability = fold_stability.dropna(subset=["auroc"]).groupby(
+        ["line", "method"]).agg(
+        folds=("fold", "nunique"), auroc_mean=("auroc", "mean"),
+        auroc_sd=("auroc", "std"), ba_mean=("balanced_accuracy", "mean"),
+        ba_sd=("balanced_accuracy", "std")).reset_index()
+    fold_stability["method"] = fold_stability.method.map(metric_labels)
     for column in ("auroc_mean", "auroc_sd", "ba_mean", "ba_sd"):
-        fold_display[column] = fold_display[column].map(fmt)
-    fold_display.columns = ["模型", "折数", "AUROC 均值", "AUROC 标准差",
-                            "平衡准确率均值", "平衡准确率标准差"]
+        fold_stability[column] = fold_stability[column].map(fmt)
+    fold_stability.columns = ["特征线", "模型", "折数", "AUROC 均值",
+                              "AUROC 标准差", "平衡准确率均值",
+                              "平衡准确率标准差"]
 
-    contrast_display = contrasts.copy()
-    contrast_display["method"] = contrast_display.method.map(method_labels)
-    for column in ("delta_auroc", "ci95_low", "ci95_high", "p_value", "p_holm"):
-        contrast_display[column] = contrast_display[column].map(
-            lambda value: fmt(value, 4))
-    contrast_display = contrast_display[
-        ["reference", "method", "delta_auroc", "ci95_low", "ci95_high",
-         "p_value", "p_holm"]]
-    contrast_display.columns = ["参照", "对比模型", "ΔAUROC", "95% CI 下限",
-                                "95% CI 上限", "p", "Holm p"]
+    if fusion_config["strategy"] == "equal":
+        fusion_note = "策略为 `equal`：power 与 connectivity 固定等权 0.5:0.5。"
+    else:
+        fusion_note = (f"策略为 `gated_power_law`（τ={float(fusion_config.get('tau', 0.1)):g}，"
+                       f"γ={float(fusion_config.get('gamma', 2.0)):g}）。")
 
-    selected_row = candidate_table[candidate_table.candidate.eq(selected)].iloc[0]
-    status_path = output / "prepare_status.csv"
-    quality_control = ""
-    if status_path.is_file():
-        status = pd.read_csv(status_path)
-        if {"n_windows", "n_ica", "n_mwf"}.issubset(status.columns) and len(status):
-            audit_path = output / "recordings.csv"
-            annotation_line = ""
-            if audit_path.is_file():
-                audit = pd.read_csv(audit_path)
-                if "has_annotation" in audit.columns:
-                    annotation_line = (
-                        f"- {int(audit.has_annotation.sum())}/{len(audit)} 条记录带 "
-                        f"csv_bi 标注；发作段及 ±30 s 缓冲已从背景窗中剔除。\n"
-                    )
-            quality_control = f"""### 预处理质控
-
-- {len(status)} 条记录通过背景窗要求（至少 {MIN_WINDOWS} 个 20 s 窗），
-  共 {int(status.n_windows.sum())} 个窗，平均 {status.n_windows.mean():.2f} 个/记录。
-{annotation_line}- ICA 每条记录删除 {int(status.n_ica.min())}–{int(status.n_ica.max())} 个与
-  FP1/FP2 前置代理相关的成分（均值 {status.n_ica.mean():.2f}）。
-- 常规 MWF 每窗平均处理 {status.n_mwf.sum() / max(status.n_windows.sum(), 1):.2f}
-  个通道候选（全部 19 通道进入同一个 frequency 模式组）。
-
-"""
-    phase_note = (
-        "本次选择落在 1 rad（接近全通相位门），提示强相位筛选在该数据上没有"
-        "带来可检出的增益。"
-        if abs(float(selected_row.phase_rad) - 1.0) < 1e-9 else
-        f"本次选择落在 {selected_row.phase_rad:g} rad。"
-    )
-    oof_summary = "、".join(
-        f"{method_labels[method]} {oof_auc[method]:.3f}" for method in METHODS)
-    report = f"""# TUEP: ECMAD 分类与四种 XGBoost 基线
+    report = f"""# TUEP：ECMAD 分类器与四种 XGBoost 基线
 
 ## 数据与划分
 
 - 数据根目录：`{state.get('data_root', '~/Data/tuep/v3.1.0')}`。
 - 阳性类：`control`（无癫痫，label=1）；阴性类：`epilepsy`（癫痫，label=0）。
-- 受试者级分层划分：锁定测试集 {n_test_actual} 人（按 {TEST_FRACTION:.0%} 预留），
-  开发集 {n_development_actual} 人做 {FOLDS} 折分层交叉验证；每折训练集为
-  开发集的 4/5、验证集为 1/5，测试集在所有折中保持锁定。
+- 受试者级分层划分：锁定测试集 {n_test} 人（按 {TEST_FRACTION:.0%} 预留），
+  开发集 {n_dev} 人做 {FOLDS} 折分层交叉验证；每折训练集为开发集的 4/5、
+  验证集为 1/5，测试集在所有折中保持锁定。
 - 每位受试者只出现在一个划分角色中；同一受试者的多个 session/记录始终同组。
-  TUEP 标签位于受试者级（00_epilepsy vs 01_no_epilepsy）。
 - 仅使用背景 EEG：按 csv_bi 标注剔除 seizure 段及其 ±30 s 缓冲，
-  每记录最多取前 1200 s 可用背景。
-- 共 {state['n_subjects']} 名受试者、{state['n_windows']} 个 20 s 窗。
+  每记录最多取前 {DURATION_SEC:g} s 可用背景。
+- 共 {state['n_subjects']} 名受试者、{state['n_windows']} 个 {EPOCH_SEC:g} s 窗。
 - 测试集分布：epilepsy {int(counts.get(0, 0))} 人，control {int(counts.get(1, 0))} 人。
 
 ## 方法
 
-所有模型共用同一套 19 通道、0.5–40 Hz 带通、125 Hz 重采样、20 s 非重叠窗和
-Raw 导出的 ≤200 µV 伪迹掩码。每个窗提取 211 个功率/时域特征和 80 个
-相干/PLV 特征，拼接为 291 维后输入单一 XGBoost（ECMAD combo 为 specific
-与 coherent 特征拼接，582 维）。XGBoost 使用 ECMAD 分类器的固定参数
-（300 棵树、深度 3、学习率 0.05），样本权重使每位受试者总权重相同。
+- 导联：MDD（ds003478）四组方案，{len(CHANNELS)} 导；分组为 {[list(g) for g in CHANNEL_GROUPS]}。
+  不在任何分组中的导联不进入任何模型，基线也使用完全相同的 {len(CHANNELS)} 导。
+- 预处理：0.5–40 Hz 带通、125 Hz 重采样、20 s 非重叠窗、Raw 导出的 ≤200 µV 伪迹掩码。
+- 两条独立特征线：power 线为每导联 5 个频带的相对功率与 log10 功率
+  （{state['n_features']['power']['raw']} 维）；connectivity 线为 {len(PAIRS)} 对同源电极 ×
+  5 频带 × {{相干, PLV}}（{state['n_features']['connectivity']['raw']} 维）。两条线分别训练、
+  分别报告，并给出开发集冻结权重的融合结果。
+- XGBoost 使用分类器固定参数（300 棵树、深度 3、学习率 0.05），样本权重使每位受试者总权重相同。
 
 | 模型 | 输入表示 |
 |---|---|
-| Raw | 19 通道原始 EEG |
-| 常规 ICA | FastICA（19 成分），删除与 FP1/FP2 前置代理 \\|r\\|>0.5 的成分后重建 |
-| 常规 MWF | 全部 19 通道作为一个 Wiener 组，frequency 模式，取 specific 输出 |
-| xDAWN | 按 ECMAD 的 4 个 channel group 分别用训练窗标签拟合 xDAWN（每组每类 1 个成分，共 2 个成分；每条训练记录最多随机抽取 5 个窗用于拟合），只在训练折拟合，验证/测试折仅变换 |
-| ECMAD | 逐窗相位门控通道组 Wiener 分解得到的 specific/coherent 成分（4 个相位门），按开发集 OOF AUROC 自动选择相位与分支（specific/coherent/combo） |
+| Raw | {len(CHANNELS)} 通道原始 EEG |
+| 常规 ICA | FastICA（{config['ica']['n_components']} 成分），删除与 FP1/FP2 前置代理 \\|r\\|>0.5 的成分后重建 |
+| 常规 MWF | 全部 {len(CHANNELS)} 导作为一个 Wiener 组，frequency 模式，取 specific 输出 |
+| xDAWN | 按 ECMAD 的 {len(CHANNEL_GROUPS)} 个 channel group 分别用训练窗标签拟合 xDAWN（每组每类 1 个成分，共 {2 * len(CHANNEL_GROUPS)} 个成分；每条训练记录最多随机抽取 {XDAWN_FIT_EPOCHS_PER_RECORDING} 个窗用于拟合），只在训练折拟合，验证/测试折仅变换；在成分上提取两条特征线 |
+| ECMAD | 逐窗相位门控通道组 Wiener 分解得到的 specific/coherent 成分（{len(PHASES)} 个相位门），按开发集 OOF AUROC 每条线独立选择相位与分支（specific/coherent；不含 raw 与 combo） |
 
-{quality_control}ECMAD 自动选择结果为 **{selected_row.phase_rad:g} rad / {selected_row.branch}**
-（开发集 OOF AUROC {selected_row.oof_auroc:.4f}，测试集集成 AUROC
-{selected_row.test_ensemble_auroc:.4f}）。候选表见下。
+ECMAD 自动选择：{state['selected']}。候选表见下。
 
 {md_table(candidate_display)}
 
 ## 主要结果（锁定测试集，5 折模型概率平均）
 
-{md_table(table)}
+{md_table(method_table)}
 
-![ROC](../figures/roc_test.png)
+![ROC power](../figures/roc_power.png)
 
-![AUROC](../figures/auroc_ci.png)
+![ROC connectivity](../figures/roc_connectivity.png)
 
-## 逐折稳定性
+![AUROC](../figures/auroc_by_line.png)
 
-{md_table(fold_display)}
+## 两线融合结果
+
+融合权重和阈值只在开发集 OOF 预测上冻结；测试集不参与。
+{fusion_note}
+
+{md_table(fusion_table)}
+
+![ROC fusion](../figures/roc_fusion.png)
 
 ## 与 ECMAD 的配对比较
 
 以 ECMAD 为参照，对同一批测试受试者做按类别分层的 2,000 次配对 bootstrap；
-ΔAUROC > 0 表示 ECMAD 更高。Holm 校正覆盖 4 个对比。
+ΔAUROC > 0 表示 ECMAD 更高。Holm 校正覆盖每个特征线的 4 个对比。
 
-{md_table(contrast_display)}
+{md_table(contrasts_display)}
 
-## ECMAD 候选相位/分支
+融合概率的配对比较：
 
-![ECMAD candidates](../figures/ecmad_candidates.png)
+{fusion_contrast_table}
+
+## 逐折稳定性
+
+{md_table(fold_stability)}
 
 ## 解释与局限
 
-- ECMAD 的 specific/coherent 在本次实验中由逐 20 s 窗的相位门控通道组
-  Wiener 分解直接生成（非重叠窗，specific + coherent = raw），未使用连续
-  重叠相加缓存；相位/分支只在开发集 OOF 上选择，测试集未参与选择。
-- {phase_note}
-- xDAWN 只在每条训练记录中随机抽取最多 5 个窗拟合空间滤波器，其余训练窗
-  仅用于投影和特征提取；这是为控制大样本拟合成本所做的近似。
-- 开发集 OOF AUROC 为 {oof_summary}，均在 0.5 附近，说明单折模型在未见
-  患者上的泛化能力有限；锁定测试集只有 {n_test_actual} 人，集成 AUROC 的
-  95% CI 很宽，且四个对比的 Holm p 值均不显著。因此本表不应被解释为
-  任一方法具有稳定的患者级泛化优势。
-- 阈值由接近随机的开发集 OOF 预测选择，因此 ECMAD 的测试平衡准确率
-  （0.503）与测试 AUROC（0.774）明显不一致；在此设置下应以 AUROC 为主，
-  阈值化指标不可靠。
-- 阳性类为 `control`。AUROC 不受类别方向影响，但灵敏度对应 control、特异度
-  对应 epilepsy，解释时应结合标签方向。
-- 仅使用背景 EEG（已剔除发作段 ±30 s），因此结果衡量的是背景脑电中的
-  癫痫/对照差异，不是发作检测性能。
-- ICA 没有 EOG 导联，使用 FP1/FP2 均值作为眼动代理；这是 TUEP 上的常规
-  近似，可能低估眼动成分的剔除效果。
-- xDAWN 在静息态上没有事件相关电位，本文把 20 s 窗当作伪 trial、用诊断标签
-  监督拟合空间滤波器，因此它是“分组 xDAWN 空间滤波 + XGBoost”的监督基线。
-- Raw/ICA/MWF/xDAWN 均为单一候选；ECMAD 有 {len(ECMAD_CANDIDATES)} 个候选并在
-  开发集上选择，因此 ECMAD 的结果包含输入选择带来的乐观性，报告同时给出全部候选。
-- TUEP 的标签位于受试者级，同一受试者的多个 session 被合并为患者级概率；
-  窗概率先平均到记录、再平均到受试者。
-- 阈值为开发集 OOF 上按平衡准确率选择后冻结；测试集指标依赖该阈值。
+- ECMAD 的 specific/coherent 由逐 20 s 窗的相位门控通道组 Wiener 分解生成
+  （非重叠窗，specific + coherent = raw）；相位/分支只在开发集 OOF 上选择，
+  测试集未参与选择。
+- 开发集 OOF AUROC 为各方法在开发集上的折外表现；ECMAD 一列含候选选择偏乐观，
+  报告同时给出留一折选择后的数值。
+- 锁定测试集只有 {n_test} 人，AUROC 的 95% CI 很宽；“差异不显著”不等于“没有差异”。
+- 阳性类为 `control`；AUROC 不受类别方向影响，但灵敏度对应 control、特异度对应 epilepsy。
+- 仅使用背景 EEG（已剔除发作段 ±30 s），结果衡量背景脑电中的癫痫/对照差异，
+  不是发作检测性能。
+- ICA 没有 EOG 导联，使用 FP1/FP2 均值作为眼动代理；这是 TUEP 上的常规近似。
+- 下游分类性能是间接指标，不能单独证明生理去噪的正确性。
 - 结果为探索性分析；配对 p 值仅描述本次固定测试集上的不确定性。
 """
     (summary / "report.md").write_text(report, encoding="utf-8")
@@ -1328,7 +1209,7 @@ def main() -> None:
     parser.add_argument("--data-root", type=Path,
                         default=Path("~/Data/tuep/v3.1.0"))
     parser.add_argument("--output", type=Path,
-                        default=ROOT / "results" / "tuep_ecmad_classifier")
+                        default=ROOT / "results" / "tuep_ecmad_classifier_mdd")
     parser.add_argument("--workers", type=int, default=16,
                         help="recording-level preprocessing worker processes")
     parser.add_argument("--train-threads", type=int, default=8,
@@ -1340,6 +1221,10 @@ def main() -> None:
                         help="Use a small stratified subset and 50 trees")
     parser.add_argument("--force", action="store_true",
                         help="Rebuild feature caches")
+    parser.add_argument("--fusion-strategy", choices=FUSION_STRATEGIES, default=None,
+                        help="Two-line fusion: gated_power_law (development-frozen "
+                             "adaptive weights) or equal (fixed 0.5:0.5); default "
+                             "reuses run_config.json")
     args = parser.parse_args()
     if args.workers < 1 or args.train_threads < 1:
         parser.error("--workers and --train-threads must be positive")
@@ -1349,6 +1234,7 @@ def main() -> None:
     if args.smoke:
         output = output.with_name(output.name + "_smoke")
     output.mkdir(parents=True, exist_ok=True)
+    fusion = resolve_fusion_config(output, args.fusion_strategy)
 
     all_records = discover(data_root)
     records = eligible_records(all_records)
@@ -1409,20 +1295,37 @@ def main() -> None:
             "symmetric_pairs": [list(pair) for pair in PAIRS],
             "phases": [{"rad": phase, "tag": tag} for phase, tag in PHASES],
             "branches": list(BRANCHES),
+            "methods": list(METHODS),
+            "wiener": {"mode": "phasegated",
+                       "nperseg": ECMAD_NPERSEG,
+                       "nperseg_sec": ECMAD_NPERSEG_SEC,
+                       "ecmad_epoch_sec": ECMAD_EPOCH_SEC,
+                       "overlap": "origin/ecmad overlap-save + Hann cross-fade",
+                       "freq_band": [0.5, 40.0],
+                       "coherence_threshold": 0.15,
+                       "coherent_gate_enabled": False,
+                       "protected_band_hz": None,
+                       "filter_magnitude_threshold": ECMAD_FILTER_MAG_THRESHOLD,
+                       "overlap_policy": "coherence_weighted"},
+            "feature_lines": list(FAMILIES),
+            "fusion": fusion,
             "preprocessing": {"sfreq": SFREQ, "bandpass": [0.5, 40.0],
                               "duration_sec": DURATION_SEC,
                               "epoch_sec": EPOCH_SEC,
                               "artifact_uv": ARTIFACT_UV,
                               "min_windows": MIN_WINDOWS,
                               "background_only": True,
-                              "seizure_buffer_sec": 30.0},
+                              "seizure_buffer_sec": 30.0,
+                              "power_nperseg": POWER_NPERSEG,
+                              "connectivity_nperseg": CONN_NPERSEG},
             "ica": {"method": "fastica", "n_components": len(CHANNELS),
                     "corr_threshold": ICA_CORR_THRESHOLD},
-            "mwf": {"mode": "frequency", "groups": "all-channels",
-                    "nperseg": 500},
-            "xdawn": {"components_per_class_per_group": XDAWN_COMPONENTS_PER_CLASS,
+            "xdawn": {"components_per_class_per_group": 1,
                       "fit_epochs_per_recording": XDAWN_FIT_EPOCHS_PER_RECORDING,
-                      "reg": XDAWN_REG},
+                      "reg": 1e-6, "fitted_on": "training windows only"},
+            "mwf": {"mode": "frequency", "groups": "all-channels",
+                    "nperseg": 500, "filter_magnitude_threshold": None,
+                    "protected_band_hz": None, "coherent_gate_enabled": False},
             "xgboost": dict(PARAMS, n_jobs=args.train_threads, device="cpu",
                             n_estimators=50 if args.smoke else PARAMS["n_estimators"]),
             "split": {"seed": SEED, "test_fraction": TEST_FRACTION,

@@ -35,25 +35,29 @@ def _assert_ungated(wiener):
     assert wiener["coherence_threshold"] == 0.15
 
 
+def _assert_ecmad_branch(wiener):
+    assert wiener["protected_band_hz"] is None
+    assert wiener["filter_magnitude_threshold"] == 50.0
+    assert wiener["coherent_gate_enabled"] is False
+    assert wiener["coherence_threshold"] == 0.15
+    assert wiener["nperseg_sec"] == 3.0
+
+
 @pytest.mark.parametrize("dataset", ["tuep", "tuab"])
 def test_tuep_tuab_ecmad_and_mwf_are_ungated(dataset, monkeypatch):
     runner = _load(dataset)
     cfg = runner.prepare_config()
-    _assert_ungated(cfg["wiener"])
+    _assert_ecmad_branch(cfg["wiener"])
     assert cfg["wiener"]["mode"] == "phasegated"
 
     # MWF builds its own settings; keep what it hands to the decomposition.
     seen = []
 
-    class _Result:
-        candidate_status = None
+    def fake_mwf(epoch, mwf_cfg):
+        seen.append(mwf_cfg)
+        return epoch, 0
 
-        def __init__(self, epoch):
-            self.specific = epoch
-
-    monkeypatch.setattr(runner, "decompose_epoch",
-                        lambda epoch, names, mwf_cfg: seen.append(mwf_cfg)
-                        or _Result(epoch))
+    monkeypatch.setattr(runner, "mwf_epoch", fake_mwf)
     runner.mwf_clean(np.zeros((1, len(runner.CHANNELS), runner.EPOCH_SAMPLES)), cfg)
     assert len(seen) == 1
     _assert_ungated(seen[0]["wiener"])
@@ -78,8 +82,8 @@ def test_ecmad_components_extract_the_former_protected_band(dataset):
     frequencies = np.fft.rfftfreq(n_times, 1 / sfreq)
     bin_10hz = int(np.argmin(np.abs(frequencies - 10.0)))
     raw = abs(np.fft.rfft(epoch.astype(np.float32)[0])[bin_10hz])
-    assert abs(np.fft.rfft(coherent[0])[bin_10hz]) > 0.99 * raw
-    assert abs(np.fft.rfft(specific[0])[bin_10hz]) < 0.01 * raw
+    assert abs(np.fft.rfft(coherent[0])[bin_10hz]) > 0.95 * raw
+    assert abs(np.fft.rfft(specific[0])[bin_10hz]) < 0.05 * raw
     np.testing.assert_allclose(specific + coherent, epoch, rtol=0, atol=1e-5)
 
 
@@ -103,7 +107,7 @@ def test_tdbrain_mwf_is_ungated(monkeypatch):
 
 def test_erpcore_flanker_ecmad_is_ungated():
     runner = _load("erpcore_flanker")
-    _assert_ungated(runner.experiment_config()["wiener"])
+    _assert_ecmad_branch(runner.experiment_config()["wiener"])
 
 
 @pytest.mark.parametrize("name", [

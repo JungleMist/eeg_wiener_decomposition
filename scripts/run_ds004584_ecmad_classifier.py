@@ -6,17 +6,23 @@ Protocol
 * Subject-level stratified 20% locked test set; the remaining development set
   is split into five stratified folds (4/5 train, 1/5 validation per fold).
   Each subject is validated exactly once and the test set is identical in all
-  folds, following the earlier dataset-specific ECMAD classifiers.
+  folds.
+* Channels follow the MDD (ds003478) four-group scheme: only channels that
+  appear in an ECMAD group enter any model.  Pz is the recording reference in
+  ds004584, so the layout is the MDD 19-channel scheme minus Pz (18 channels).
 * Two independent feature lines, ``power`` and ``connectivity``.  Every line
-  is modelled by its own XGBoost. The report retains both lines and adds
-  a separate probability fusion using development-only weights.
+  is modelled by its own XGBoost and the report adds a separate probability
+  fusion using a configurable strategy: fixed equal weights or
+  development-only adaptive weights.
 * ECMAD classifier: per line, the phase/branch candidate is selected among
   ``coherent`` and ``specific`` for seven phase gates by pooled out-of-fold
   validation AUROC.  ``raw`` and ``combo`` are not part of the search.
 * Baselines: Raw, conventional ICA (frontal-proxy component removal),
   conventional MWF (one all-channel frequency-mode Wiener group) and xDAWN
-  fitted per ECMAD channel group on the training windows.  All models use the
-  same default XGBoost parameters and subject-equal sample weights.
+  fitted per ECMAD channel group (one supervised component per class and
+  group, training windows only, subject-equal).  All models use exactly the
+  same 18 channels, the same default XGBoost parameters and subject-equal
+  sample weights.
 * The recordings are short (2-6 min) eyes-open rests with frequent blinks, so
   features come from 4-s windows passing one Raw-derived +/-200 uV artifact
   mask shared by every method.  The Wiener-based methods (ECMAD, MWF) are
@@ -35,7 +41,6 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
-from copy import deepcopy
 import fcntl
 import importlib.metadata
 import importlib.util
@@ -53,28 +58,33 @@ for _variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
 
 import numpy as np
 import pandas as pd
-from scipy.signal import welch
 from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.model_selection import StratifiedKFold, train_test_split
 from xgboost import XGBClassifier
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from eeg_bg.classifier_protocol import (
+    FUSION_STRATEGIES,
+    apply_xdawn,
+    fit_xdawn,
+    resolve_fusion_config,
+    xdawn_names,
+    xdawn_pairs,
+)
 from eeg_bg.decomposition.ica import apply_ica, fit_ica
-from eeg_bg.decomposition.phase_gate import phase_gate_weights
-from eeg_bg.decomposition.wiener import (
-    WienerSolveError,
-    _max_target_ref_coherence,
-    apply_wiener_filter,
-    build_frequency_masks,
-    estimate_cross_psd,
-    filter_magnitude_threshold_from_config,
-    protected_band_from_config,
-    zero_protected_filter_bins,
+from eeg_bg.decomposition.multi_phase import (
+    _wiener_filter,
+    decompose_multi,
+    ecmad_overlap_save_multi,
+    wiener_continuous_multi,
+    wiener_config as shared_wiener_config,
 )
 from eeg_bg.input_selection.model import PARAMS
 from eeg_bg.input_selection.regions import regional_channel_groups
 from eeg_bg.input_selection.signals import extract_features
-
-ROOT = Path(__file__).resolve().parents[1]
 
 # ---------------------------------------------------------------------------
 # Frozen experiment definition
@@ -116,7 +126,7 @@ PAIRS18 = (
     ("T3", "T4"), ("T5", "T6"), ("P3", "P4"), ("O1", "O2"),
 )
 CHANNEL_ALIASES = {"T3": "T7", "T4": "T8", "T5": "P7", "T6": "P8"}
-LAYOUTS = ("auto", "std18")
+LAYOUTS = ("std18", "auto")
 
 PHASES = ((0.02, "0.02"), (0.05, "0.05"), (0.1, "0.1"), (0.3, "0.3"),
           (0.5, "0.5"), (1.0, "1.0"), (float(np.pi), "pi"))
@@ -133,6 +143,10 @@ WINDOW_SEC = 4.0
 WINDOW_SAMPLES = int(round(SFREQ * WINDOW_SEC))
 WIENER_WINDOW_SEC = 20.0
 WIENER_NPERSEG = 500
+ECMAD_EPOCH_SEC = 12.0
+ECMAD_NPERSEG_SEC = 3.0
+ECMAD_NPERSEG = int(round(ECMAD_NPERSEG_SEC * SFREQ))
+ECMAD_FILTER_MAG_THRESHOLD = 50.0
 POWER_NPERSEG = 500
 CONN_NPERSEG = 250
 ARTIFACT_UV = 200.0
@@ -142,8 +156,6 @@ TEST_FRACTION = 0.2
 FOLDS = 5
 ICA_CORR_THRESHOLD = 0.5
 ICA_MAX_ITER = 1000
-XDAWN_COMPONENTS_PER_CLASS = 1
-XDAWN_REG = 1e-6
 DATASET_NAME = "ds004584"
 RECORDING_GLOB = "sub-*/eeg/*_task-Rest_eeg.set"
 
@@ -151,11 +163,11 @@ RECORDING_GLOB = "sub-*/eeg/*_task-Rest_eeg.set"
 def cache_version(layout: str) -> str:
     """Current feature-cache key.
 
-    v4 removed the protected band and the filter-magnitude cap, so the Wiener
+    v5 uses the shared batched multi-phase solve; v4 removed the protected band, so the Wiener
     banks of every earlier cache are stale and are rebuilt from scratch.  ICA
     is fitted on the kept windows.
     """
-    return f"ds004584-ecmad-classifier-v4-{layout}"
+    return f"ds004584-ecmad-branch-v1-{layout}"
 
 
 def xgboost_params(threads: int, smoke: bool = False) -> dict:
@@ -392,186 +404,23 @@ def select_windows(data: np.ndarray, starts: np.ndarray) -> np.ndarray:
 # Wiener decomposition with work shared across phase gates
 # ---------------------------------------------------------------------------
 def wiener_config(groups, *, phasegated: bool) -> dict:
-    """Wiener settings shared by ECMAD and the MWF baseline.
-
-    Neither uses a protected band, a coherent power gate or a
-    filter-magnitude cap; candidates are admitted by the coherence threshold
-    alone.
-    """
-    mode = "phasegated" if phasegated else "frequency"
-    return {
-        "preprocessing": {"target_sfreq": SFREQ,
-                          "epoch_length_sec": WIENER_WINDOW_SEC},
-        "channels": {"channel_groups": [list(group) for group in groups],
-                     "passthrough": []},
-        "wiener": {
-            "mode": mode, "nperseg": WIENER_NPERSEG, "freq_band": list(BANDPASS),
-            "coherence_threshold": 0.15, "coherent_gate_enabled": False,
-            "protected_band_hz": None, "filter_magnitude_threshold": None,
-            "overlap_policy": "coherence_weighted",
-        },
-    }
-
-
-def _wiener_filter(S: np.ndarray, target_idx: int,
-                   reg_factor: float = 1e-4) -> np.ndarray:
-    """Per-frequency Wiener coefficients of one target.
-
-    Numerically identical to ``wiener.compute_wiener_filter``; the reference
-    block of the cross-PSD matrix is extracted once instead of once per
-    frequency bin, which matters for large groups.
-    """
-    n_channels, _, n_freqs = S.shape
-    ref_indices = [i for i in range(n_channels) if i != target_idx]
-    n_ref = len(ref_indices)
-    block = S[np.ix_(ref_indices, ref_indices)]
-    cross = S[ref_indices, target_idx, :]
-    h = np.zeros((n_ref, n_freqs), dtype=complex)
-    for f in range(n_freqs):
-        s_ref = block[:, :, f]
-        s_cross = cross[:, f]
-        # Diagonal loading: eps = reg_factor x mean(diag(S_ref)), floored at
-        # 1e-30 to avoid zero-regularisation on silent channels.
-        eps = reg_factor * max(float(np.real(np.diag(s_ref)).mean()), 1e-30)
-        try:
-            solution = np.linalg.solve(s_ref + eps * np.eye(n_ref, dtype=complex), s_cross)
-        except np.linalg.LinAlgError as exc:
-            raise WienerSolveError(f"Wiener solve failed at frequency bin {f}") from exc
-        if not np.all(np.isfinite(solution)):
-            raise WienerSolveError(
-                f"Wiener solve produced non-finite values at frequency bin {f}")
-        h[:, f] = solution
-    return h
-
-
-def decompose_multi(epoch: np.ndarray, ch_names: list[str], cfg: dict,
-                    gates: dict) -> dict:
-    """Channel-group Wiener decomposition of one window for several gates.
-
-    ``gates`` maps a label to a phase-gate threshold in radians (``None`` for
-    the ungated frequency mode).  The result for every label is exactly what
-    ``wiener.decompose_epoch`` / ``wiener_phasegated.decompose_epoch`` return
-    as ``(specific, coherent)``; only the phase-independent work (cross-PSD,
-    coherence scores and Wiener solves) is shared between gates.
-    """
-    if cfg["wiener"].get("coherent_gate_enabled", True):
-        raise ValueError("decompose_multi requires coherent_gate_enabled=False")
-    if cfg["wiener"].get("overlap_policy", "coherence_weighted") != "coherence_weighted":
-        raise ValueError("Only overlap_policy='coherence_weighted' is supported")
-    sfreq = float(cfg["preprocessing"]["target_sfreq"])
-    nperseg = cfg["wiener"]["nperseg"]
-    coh_threshold = cfg["wiener"]["coherence_threshold"]
-    mag_threshold = filter_magnitude_threshold_from_config(cfg)
-    protected_band_hz = protected_band_from_config(cfg)
-    n_times = epoch.shape[1]
-    freqs, _ = welch(epoch[0], fs=sfreq, nperseg=nperseg, window="boxcar")
-    _, freq_mask = build_frequency_masks(freqs, cfg["wiener"]["freq_band"],
-                                         protected_band_hz)
-    accepted: dict[str, list] = {label: [] for label in gates}
-    for group in cfg["channels"]["channel_groups"]:
-        try:
-            indices = [ch_names.index(ch) for ch in group]
-        except ValueError:
-            continue
-        if len(indices) < 2:
-            continue
-        group_data = epoch[indices]
-        _, S = estimate_cross_psd(group_data, sfreq, nperseg)
-        for local_idx, global_idx in enumerate(indices):
-            score = _max_target_ref_coherence(group_data, local_idx, sfreq,
-                                              nperseg, freq_mask)
-            if score < coh_threshold:
-                continue
-            try:
-                base = _wiener_filter(S, local_idx)
-            except WienerSolveError:
-                continue
-            for label, phase in gates.items():
-                h = base if phase is None else base * phase_gate_weights(
-                    S, local_idx, phase)
-                h = zero_protected_filter_bins(h, sfreq, protected_band_hz)
-                if (mag_threshold is not None and h.size
-                        and float(np.max(np.abs(h))) > mag_threshold):
-                    continue
-                _, coherent = apply_wiener_filter(
-                    group_data, h, local_idx, n_times, sfreq=sfreq,
-                    protected_band_hz=protected_band_hz)
-                accepted[label].append(("-".join(group), global_idx, score, coherent))
-    output = {}
-    for label in gates:
-        specific = epoch.copy()
-        coherent = np.zeros_like(epoch)
-        by_channel: dict[int, list] = {}
-        for pair_key, global_idx, score, candidate in accepted[label]:
-            by_channel.setdefault(global_idx, []).append((pair_key, score, candidate))
-        for global_idx, candidates in by_channel.items():
-            ordered = sorted(candidates, key=lambda item: item[0])
-            scores_ = np.array([item[1] for item in ordered], dtype=float)
-            weights = (scores_ / scores_.sum() if scores_.sum() > 0
-                       else np.full(len(ordered), 1.0 / len(ordered)))
-            fused = np.zeros(n_times)
-            for weight, (_, _, candidate) in zip(weights, ordered):
-                fused = fused + weight * candidate
-            coherent[global_idx] = fused
-            specific[global_idx] = epoch[global_idx] - fused
-        output[label] = (specific, coherent)
-    return output
-
-
-def wiener_continuous_multi(data_v: np.ndarray, ch_names: list[str], cfg: dict,
-                            gates: dict) -> dict:
-    """Continuous decomposition with 50% Hann-weighted overlap-add.
-
-    ``data_v`` is one recording in volts, as MNE returns it.  The arithmetic
-    mirrors ``eeg_bg.preprocessing.continuous.wiener_continuous_raw`` exactly
-    (20-s windows, reflect padding, per-window volt conversion, protected-band
-    restoration), so each gate reproduces that function bit for bit while the
-    phase-independent work is shared.  Returns ``{label: specific}`` in volts;
-    the coherent component is ``data_v - specific``.
-    """
-    local = deepcopy(cfg)
-    n_all = data_v.shape[1]
-    if n_all < 2:
-        raise ValueError("Recording is too short for Wiener processing")
-    n_times = min(n_all, max(2, int(round(
-        local["preprocessing"]["epoch_length_sec"] * SFREQ))))
-    local["wiener"]["nperseg"] = min(int(local["wiener"]["nperseg"]), n_times)
-    hop = max(1, n_times // 2)
-    pad = hop
-    padded = np.pad(data_v, ((0, 0), (pad, pad)), mode="reflect")
-    starts = list(range(0, padded.shape[1] - n_times + 1, hop))
-    last = padded.shape[1] - n_times
-    if not starts or starts[-1] != last:
-        starts.append(last)
-    taper = np.hanning(n_times + 2)[1:-1]
-    numerators = {label: np.zeros_like(padded) for label in gates}
-    denominator = np.zeros(padded.shape[1], dtype=float)
-    for start in starts:
-        parts = decompose_multi(padded[:, start:start + n_times] * 1e6, ch_names,
-                                local, gates)
-        for label, (specific, _) in parts.items():
-            numerators[label][:, start:start + n_times] += specific * 1e-6 * taper
-        denominator[start:start + n_times] += taper
-    protected_band_hz = protected_band_from_config(local)
-    protected_mask = None
-    if protected_band_hz is not None:
-        frequencies = np.fft.rfftfreq(n_all, d=1.0 / SFREQ)
-        protected_mask = ((frequencies >= protected_band_hz[0])
-                          & (frequencies <= protected_band_hz[1]))
-    denominator = np.maximum(denominator, np.finfo(float).eps)[pad:pad + n_all]
-    output = {}
-    for label, numerator in numerators.items():
-        specific = numerator[:, pad:pad + n_all] / denominator[None, :]
-        if protected_mask is not None:
-            coherent_fft = np.fft.rfft(data_v - specific, axis=-1)
-            coherent_fft[:, protected_mask] = 0.0
-            specific = data_v - np.fft.irfft(coherent_fft, n=n_all, axis=-1)
-        output[label] = specific
-    return output
+    """Wiener settings for ECMAD (origin/ecmad scheme) and MWF baseline (master)."""
+    if phasegated:
+        return shared_wiener_config(
+            groups, phasegated=True, sfreq=SFREQ,
+            epoch_length_sec=ECMAD_EPOCH_SEC, nperseg=ECMAD_NPERSEG,
+            nperseg_sec=ECMAD_NPERSEG_SEC, freq_band=BANDPASS,
+            filter_magnitude_threshold=ECMAD_FILTER_MAG_THRESHOLD,
+        )
+    return shared_wiener_config(
+        groups, phasegated=False, sfreq=SFREQ,
+        epoch_length_sec=WIENER_WINDOW_SEC, nperseg=WIENER_NPERSEG,
+        freq_band=BANDPASS, filter_magnitude_threshold=None,
+    )
 
 
 # ---------------------------------------------------------------------------
-# Baselines: ICA, MWF, xDAWN
+# Baselines: ICA, MWF
 # ---------------------------------------------------------------------------
 def ica_clean(windows_uv: np.ndarray, channels: list[str]):
     """Conventional FastICA; drop components correlated with the FP1/FP2 proxy.
@@ -601,90 +450,6 @@ def ica_clean(windows_uv: np.ndarray, channels: list[str]):
     return clean, len(excluded), iterations, iterations < ICA_MAX_ITER
 
 
-def xdawn_names(groups) -> list[str]:
-    return [f"G{group + 1}c{component + 1}" for group in range(len(groups))
-            for component in range(2 * XDAWN_COMPONENTS_PER_CLASS)]
-
-
-def xdawn_pairs(groups) -> list[tuple[str, str]]:
-    names = xdawn_names(groups)
-    return [(names[left], names[right])
-            for left in range(len(names)) for right in range(left + 1, len(names))]
-
-
-def _xdawn_shrink(covariance: np.ndarray, reg: float = XDAWN_REG) -> np.ndarray:
-    """Regularised covariance with the same shrinkage convention as MNE."""
-    n_channels = covariance.shape[0]
-    mu = np.trace(covariance) / n_channels
-    return (1.0 - reg) * covariance + reg * mu * np.eye(n_channels)
-
-
-def _xdawn_cov(data: np.ndarray, reg: float = XDAWN_REG) -> np.ndarray:
-    covariance = data @ data.T / max(data.shape[1], 1)
-    return _xdawn_shrink(covariance, reg)
-
-
-def fit_xdawn(epochs: np.ndarray, labels: np.ndarray, channels: list[str],
-              groups, subjects: np.ndarray) -> list[tuple[np.ndarray, list[int]]]:
-    """Fit xDAWN per ECMAD channel group on training windows.
-
-    The generalised eigendecomposition follows MNE's Xdawn algorithm: the
-    signal covariance comes from the training windows and the prototype
-    covariance from each class-average window.  Every training subject has
-    the same weight in both, however many clean windows they contribute, so
-    the estimate matches the subject-equal sample weights of the classifier.
-    Each group yields one component per class.
-    """
-    from scipy.linalg import eigh
-
-    epochs = np.asarray(epochs, dtype=np.float64)
-    labels = np.asarray(labels, dtype=int)
-    names, member = np.unique(np.asarray(subjects), return_inverse=True)
-    if len(names) < 2:
-        raise ValueError("xDAWN needs at least two training subjects")
-    subject_labels = np.array([labels[member == index][0] for index in range(len(names))])
-    covariance = np.zeros((len(channels), len(channels)))
-    prototypes = np.zeros((2, len(channels), epochs.shape[2]))
-    for index in range(len(names)):
-        part = epochs[member == index]
-        flat = part.transpose(1, 0, 2).reshape(len(channels), -1)
-        covariance += flat @ flat.T / flat.shape[1]
-        prototypes[subject_labels[index]] += part.mean(axis=0)
-    signal_cov = _xdawn_shrink(covariance / len(names))
-    filters = []
-    for group in groups:
-        indices = [channels.index(name) for name in group]
-        n_components = min(XDAWN_COMPONENTS_PER_CLASS, len(indices) - 1)
-        group_signal_cov = signal_cov[np.ix_(indices, indices)]
-        matrices = []
-        for target in (0, 1):
-            if not (subject_labels == target).any():
-                raise ValueError(f"No class-{target} subjects available for xDAWN")
-            prototype_cov = _xdawn_cov(prototypes[target][indices]
-                                       / (subject_labels == target).sum())
-            try:
-                eigenvalues, eigenvectors = eigh(prototype_cov, group_signal_cov)
-            except np.linalg.LinAlgError:
-                left, _, _ = np.linalg.svd(
-                    class_epochs.transpose(1, 0, 2).reshape(len(indices), -1),
-                    full_matrices=False)
-                matrices.append(left[:, :n_components].T)
-                continue
-            order = np.argsort(eigenvalues)[::-1]
-            eigenvectors = eigenvectors[:, order]
-            eigenvectors /= np.maximum(
-                np.linalg.norm(eigenvectors, axis=0, keepdims=True), 1e-12)
-            matrices.append(eigenvectors[:, :n_components].T)
-        filters.append((np.vstack(matrices).astype(np.float64), indices))
-    return filters
-
-
-def apply_xdawn(epochs: np.ndarray, filters) -> np.ndarray:
-    parts = [np.einsum("fc,nct->nft", matrix, epochs[:, indices, :])
-             for matrix, indices in filters]
-    return np.concatenate(parts, axis=1)
-
-
 # ---------------------------------------------------------------------------
 # Feature extraction: two independent lines
 # ---------------------------------------------------------------------------
@@ -703,14 +468,18 @@ def line_features(windows: np.ndarray, names, pairs) -> dict:
     ``power``: per channel x 5 bands x {relative, log10} band power.
     ``connectivity``: per homotopic pair x 5 bands x {coherence, PLV}.
     The two matrices are separate feature lines and are never concatenated.
+    Non-finite connectivity entries from zero-energy (fully rejected) coherent
+    channels are mapped to zero, matching ``classifier_protocol.line_features``.
     """
     names = list(names)
     output = {}
     for family, nperseg in (("power", POWER_NPERSEG), ("connectivity", CONN_NPERSEG)):
         cfg = _feature_config(names, pairs, nperseg)
-        output[family] = np.asarray(
-            extract_features(np.asarray(windows, dtype=np.float64), names, cfg,
-                             (family,))[family], dtype=np.float32)
+        output[family] = np.nan_to_num(
+            np.asarray(
+                extract_features(np.asarray(windows, dtype=np.float64), names, cfg,
+                                 (family,))[family], dtype=np.float32),
+            nan=0.0, posinf=0.0, neginf=0.0)
     return output
 
 
@@ -779,18 +548,19 @@ def prepare_record(job) -> dict:
     # filter-magnitude cap.  The Wiener path takes volts so it reproduces
     # wiener_continuous_raw exactly.
     ecmad_cfg = wiener_config(groups, phasegated=True)
-    specific = wiener_continuous_multi(data_uv / 1e6, channels, ecmad_cfg,
-                                       {tag: phase for phase, tag in PHASES})
+    ecmad_parts = ecmad_overlap_save_multi(
+        data_uv, channels, ecmad_cfg, {tag: phase for phase, tag in PHASES}
+    )
     mwf_cfg = wiener_config([list(channels)], phasegated=False)
-    specific.update(wiener_continuous_multi(data_uv / 1e6, channels, mwf_cfg,
-                                            {"mwf": None}))
-    banks = {"mwf": specific["mwf"] * 1e6}
+    specific_mwf = wiener_continuous_multi(data_uv / 1e6, channels, mwf_cfg,
+                                           {"mwf": None})
+    banks = {"mwf": specific_mwf["mwf"] * 1e6}
     # Quality control: share of the Raw window power each method assigns
     # to its coherent component, identical for both branches.
     removed = {"mwf": data_uv - banks["mwf"]}
     for _, tag in PHASES:
-        banks[f"specific_{tag}"] = specific[tag] * 1e6
-        banks[f"coherent_{tag}"] = data_uv - banks[f"specific_{tag}"]
+        banks[f"specific_{tag}"] = ecmad_parts[tag][0]
+        banks[f"coherent_{tag}"] = ecmad_parts[tag][1]
         removed[tag] = banks[f"coherent_{tag}"]
     for bank, continuous in banks.items():
         windows[bank] = select_windows(continuous, starts)
@@ -924,12 +694,14 @@ def candidate_bank(candidate: str) -> str:
     """Map a model candidate to its cached signal bank."""
     if candidate in ("raw", "ica", "mwf"):
         return candidate
+    if candidate == "xdawn":
+        raise ValueError("xDAWN filters are fold-specific and have no bank")
     _, tag, branch = candidate.split("_", 2)
     return f"{branch}_{tag}"
 
 
 def candidate_meta(candidate: str) -> dict:
-    if candidate in ("raw", "ica", "mwf", "xdawn"):
+    if candidate in BASELINES:
         return {"branch": candidate, "phase_rad": float("nan"), "phase_tag": ""}
     _, tag, branch = candidate.split("_", 2)
     phase = next(value for value, name in PHASES if name == tag)
@@ -1043,28 +815,30 @@ def run_training(records: pd.DataFrame, output: Path, folds: list[dict],
                 for mask, sink in ((validation, validation_rows), (test, test_rows)):
                     sink.append(subject_predictions(model, features[mask], rows[mask])
                                 .assign(family=family, candidate=candidate, fold=index))
-        # xDAWN: filters are fold-specific and fit on training windows only.
+        # xDAWN: per-group filters are fold-specific and fitted on the
+        # training windows only, with every training subject weighted equally.
         training_windows = np.concatenate([
             np.asarray(block[train[first:last]], dtype=np.float32)
             for block, first, last in blocks if train[first:last].any()])
         if len(training_windows) != int(train.sum()):
             raise ValueError("xDAWN training windows do not align")
-        filters = fit_xdawn(training_windows, labels, channels, groups,
-                            rows.participant_id.to_numpy()[train])
+        filters = fit_xdawn(
+            training_windows, labels, channels, groups,
+            subjects=rows.participant_id.to_numpy()[train])
         del training_windows
-        components = np.concatenate([
-            apply_xdawn(np.asarray(block, dtype=np.float32), filters)
-            for block, _, _ in blocks])
+        components = apply_xdawn(
+            np.concatenate([np.asarray(block, dtype=np.float32)
+                            for block, _, _ in blocks]), filters)
         if len(components) != len(rows):
             raise ValueError("xDAWN rows do not align")
-        xdawn_dim = {}
-        for family, features in line_features(components, xdawn_names(groups),
-                                              xdawn_pairs(groups)).items():
-            xdawn_dim[family] = int(features.shape[1])
+        for family, features in line_features(
+                components, xdawn_names(groups), xdawn_pairs(groups)).items():
+            n_features[family]["xdawn"] = int(features.shape[1])
             model = fit_model(features[train], labels, weights, params)
             for mask, sink in ((validation, validation_rows), (test, test_rows)):
                 sink.append(subject_predictions(model, features[mask], rows[mask])
                             .assign(family=family, candidate="xdawn", fold=index))
+        del components
         print(f"Fold {index}/{len(folds)} complete ({time.time() - started:.0f}s)",
               flush=True)
 
@@ -1117,11 +891,9 @@ def run_training(records: pd.DataFrame, output: Path, folds: list[dict],
     print(f"Selected ECMAD candidate per line: {selected}", flush=True)
     return {"selected": selected, "n_windows": int(len(rows)),
             "n_subjects": int(rows.participant_id.nunique()),
-            "n_features": {family: {"raw": n_features[family]["raw"],
-                                    "ica": n_features[family]["ica"],
-                                    "mwf": n_features[family]["mwf"],
-                                    "xdawn": xdawn_dim[family],
-                                    "ecmad": n_features[family][selected[family]]}
+            "n_features": {family: {method: n_features[family][method]
+                                    for method in BASELINES} |
+                           {"ecmad": n_features[family][selected[family]]}
                            for family in FAMILIES}}
 
 
@@ -1133,7 +905,7 @@ def main() -> None:
     parser.add_argument("--data-root", type=Path,
                         default=Path("~/Data/ds004584"))
     parser.add_argument("--output", type=Path, default=None)
-    parser.add_argument("--layout", choices=LAYOUTS, default="auto")
+    parser.add_argument("--layout", choices=LAYOUTS, default="std18")
     parser.add_argument("--workers", type=int, default=32,
                         help="recording-level preprocessing worker processes")
     parser.add_argument("--train-threads", type=int, default=8,
@@ -1146,17 +918,22 @@ def main() -> None:
                         help="Rebuild feature caches")
     parser.add_argument("--no-sensitivity", action="store_true",
                         help="Skip the XGBoost library-default sensitivity fits")
+    parser.add_argument("--fusion-strategy", choices=FUSION_STRATEGIES, default=None,
+                        help="Two-line fusion: gated_power_law (development-frozen "
+                             "adaptive weights) or equal (fixed 0.5:0.5); default "
+                             "reuses run_config.json")
     args = parser.parse_args()
     if args.workers < 1 or args.train_threads < 1:
         parser.error("--workers and --train-threads must be positive")
 
     data_root = args.data_root.expanduser().resolve()
-    suffix = "_std18" if args.layout == "std18" else ""
+    suffix = "_mdd18" if args.layout == "std18" else ""
     output = (args.output or ROOT / "results" / f"ds004584_ecmad_classifier{suffix}")
     output = output.expanduser().resolve()
     if args.smoke:
         output = output.with_name(output.name + "_smoke")
     output.mkdir(parents=True, exist_ok=True)
+    fusion = resolve_fusion_config(output, args.fusion_strategy)
 
     records = discover(data_root)
     if args.smoke:
@@ -1206,22 +983,26 @@ def main() -> None:
             "phases": [{"rad": phase, "tag": tag} for phase, tag in PHASES],
             "branches": list(BRANCHES),
             "feature_lines": list(FAMILIES),
+            "fusion": fusion,
             "preprocessing": {
                 "sfreq": SFREQ, "bandpass": list(BANDPASS), "reference": "average (layout)",
                 "window_sec": WINDOW_SEC, "artifact_uv": ARTIFACT_UV,
                 "min_windows": MIN_WINDOWS, "wiener_window_sec": WIENER_WINDOW_SEC,
                 "wiener_overlap": "50% Hann-weighted overlap-add",
+                "ecmad_epoch_sec": ECMAD_EPOCH_SEC,
+                "ecmad_nperseg_sec": ECMAD_NPERSEG_SEC,
+                "ecmad_overlap": "origin/ecmad overlap-save (half=nperseg//2) + Hann cross-fade",
                 "power_nperseg": POWER_NPERSEG, "connectivity_nperseg": CONN_NPERSEG,
             },
             "wiener_ecmad": wiener_config(groups, phasegated=True)["wiener"],
             "wiener_mwf": wiener_config([list(channels)], phasegated=False)["wiener"],
+            "xdawn": {"components_per_class_per_group": 1,
+                      "fit_windows": "all training windows, subject-equal",
+                      "reg": 1e-6, "fitted_on": "training windows only"},
             "ica": {"method": "fastica", "n_components": len(channels) - 1,
                     "n_components_rule": "rank of the average-referenced data",
                     "fit_on": "kept artifact-free windows",
                     "corr_threshold": ICA_CORR_THRESHOLD, "max_iter": ICA_MAX_ITER},
-            "xdawn": {"components_per_class_per_group": XDAWN_COMPONENTS_PER_CLASS,
-                      "reg": XDAWN_REG, "weighting": "subject-equal",
-                      "fit_on": "training windows of the fold"},
             "xgboost": params,
             "split": {"seed": SEED, "test_fraction": TEST_FRACTION, "folds": FOLDS},
             "cache_version": cache_version(args.layout),

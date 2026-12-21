@@ -10,7 +10,7 @@ library-default predictions or the other channel layout are available.
 Usage
 -----
     conda run -n eeg_pipeline python scripts/build_ds004584_ecmad_report.py \
-        [--output results/ds004584_ecmad_classifier]
+        [--output results/ds004584_ecmad_classifier_mdd18]
 """
 from __future__ import annotations
 
@@ -24,23 +24,28 @@ import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 FAMILIES = ("power", "connectivity")
 BASELINES = ("raw", "ica", "mwf", "xdawn")
 METHODS = (*BASELINES, "ecmad")
 METHOD_LABELS = {"raw": "Raw", "ica": "常规 ICA", "mwf": "常规 MWF",
-                 "xdawn": "xDAWN（同 ECMAD 分组）", "ecmad": "ECMAD（自动选择）"}
+                 "xdawn": "xDAWN（同 ECMAD 分组）",
+                 "ecmad": "ECMAD（自动选择）"}
 FAMILY_TITLES = {"power": "power 线（每导联相对功率与对数功率）",
                  "connectivity": "connectivity 线（同源电极对的相干与 PLV）"}
 PHASE_TAGS = ("0.02", "0.05", "0.1", "0.3", "0.5", "1.0", "pi")
 PHASE_VALUES = (0.02, 0.05, 0.1, 0.3, 0.5, 1.0, float(np.pi))
 PHASE_LABEL = {"pi": "π"}
 BRANCHES = ("specific", "coherent")
-LAYOUT_NAMES = {"auto": "60 导公共导联 + 自动区域分组", "std18": "标准 18 导联 + 固定四组"}
-LAYOUT_ROLES = {"auto": "主分析", "std18": "布局敏感性分析"}
+LAYOUT_NAMES = {"auto": "60 导公共导联 + 自动区域分组",
+                "std18": "MDD 四组方案（19 导联减 Pz，共 18 导）"}
+LAYOUT_ROLES = {"auto": "布局敏感性分析", "std18": "主分析"}
 LAYOUT_LABELS = {name: f"{LAYOUT_NAMES[name]}（{LAYOUT_ROLES[name]}）"
                  for name in LAYOUT_NAMES}
-COLORS = {"raw": "#6b7280", "ica": "#2563eb", "mwf": "#059669", "xdawn": "#d97706",
-          "ecmad": "#dc2626"}
+COLORS = {"raw": "#6b7280", "ica": "#2563eb", "mwf": "#059669",
+          "xdawn": "#d97706", "ecmad": "#dc2626"}
 
 
 def analysis_module():
@@ -572,6 +577,10 @@ def within_sex_table(within_sex: pd.DataFrame) -> str:
 def build_report(output: Path, data: dict, candidates: pd.DataFrame, config: dict,
                  extras: dict) -> str:
     results, metrics = data["results"], data["metrics"]
+    fusion_config = data.get("fusion_config") or {
+        "strategy": "gated_power_law", "tau": 0.1, "gamma": 2.0}
+    fusion_label = ("固定等权" if fusion_config["strategy"] == "equal"
+                    else "按开发集表现加权")
     cohort, balance = data["cohort"], data["balance"]
     excluded, status = data["excluded"], data.get("status")
     records = pd.read_csv(output / "recordings.csv")
@@ -683,11 +692,12 @@ def build_report(output: Path, data: dict, candidates: pd.DataFrame, config: dic
                       f"完整队列的结果见主分析目录。\n\n")
     other_layout = "std18" if config["layout"] == "auto" else "auto"
     reproduction = []
-    for name in ("auto", "std18"):
+    for name in ("std18", "auto"):
         role = LAYOUT_ROLES[name]
         command = ("conda run --no-capture-output -n eeg_pipeline python scripts/run_ds004584_ecmad_classifier.py "
                    f"--stage all --workers 40 --layout {name}")
-        target = ROOT / "results" / ("ds004584_ecmad_classifier" + ("_std18" if name == "std18" else ""))
+        target = ROOT / "results" / ("ds004584_ecmad_classifier" +
+                                     ("_mdd18" if name == "std18" else ""))
         if output.name.endswith("_smoke"):
             command += " --smoke"
             target = target.with_name(target.name + "_smoke")
@@ -703,8 +713,8 @@ def build_report(output: Path, data: dict, candidates: pd.DataFrame, config: dic
 ## 1. 摘要
 
 本报告把 ECMAD 分类器应用于 ds004584（睁眼静息态，PD vs Control），在同一划分上比较
-Raw、常规 ICA、常规 MWF 与“同 ECMAD 分组”的 xDAWN 四种基线。power 线与 connectivity 线
-各自独立建模并分别报告。第 6 节另列按开发集表现加权的概率融合结果。
+Raw、常规 ICA、常规 MWF 与 xDAWN 四种 XGBoost 基线。power 线与 connectivity 线
+各自独立建模并分别报告。第 6 节另列{fusion_label}的概率融合结果。
 
 - 数据：{discovered.get('PD', 0) + discovered.get('Control', 0)} 名被试（PD {discovered.get('PD', 0)} / Control {discovered.get('Control', 0)}），
   剔除 {n_excluded} 人后分析 {n_dev + n_test} 人（开发集 {n_dev}、锁定测试集 {n_test}），共 {n_windows} 个 {prep['window_sec']:g} s 窗。
@@ -759,8 +769,7 @@ Wiener 类方法（ECMAD、MWF）的滤波器在 20 s 窗上估计，不依赖�
 - **connectivity 线**：{len(config['homotopic_pairs'])} 对同源电极 × 5 频带 × {{相干, PLV}}，
   Hann 窗 nperseg {prep['connectivity_nperseg']}，共 {feature_count('connectivity', 'raw')} 维。
 
-**ECMAD**：相位门控通道组 Wiener 分解，在连续记录上以 {prep['wiener_window_sec']:g} s 窗、50% Hann 加权重叠相加执行
-（与 `eeg_bg.preprocessing.continuous.wiener_continuous_raw` 逐位一致）。Wiener 参数：nperseg {config['wiener_ecmad']['nperseg']}、
+**ECMAD**：相位门控通道组 Wiener 分解，在连续记录上以 {prep.get('ecmad_epoch_sec', prep['wiener_window_sec']):g} s 窗、{prep.get('ecmad_overlap', prep.get('wiener_overlap', '50% Hann-weighted overlap-add'))} 执行。Wiener 参数：nperseg {config['wiener_ecmad']['nperseg']}、
 相干门限 {config['wiener_ecmad']['coherence_threshold']}、保护带 {protected_band_text(config['wiener_ecmad']['protected_band_hz'])}、
 滤波器幅值门限 {filter_magnitude_text(config['wiener_ecmad']['filter_magnitude_threshold'])}、重叠候选按相干性加权融合。
 搜索空间为 {len(PHASE_TAGS)} 个相位门（{', '.join(phase_label(tag) for tag in PHASE_TAGS)} rad）× {{specific, coherent}}，
@@ -773,16 +782,15 @@ Wiener 类方法（ECMAD、MWF）的滤波器在 20 s 窗上估计，不依赖�
 | Raw | 不做去噪的原始 EEG |
 | 常规 ICA | FastICA（{config['ica']['n_components']} 成分，即平均参考后的数据秩；逐记录在保留的干净窗上拟合），删除与 Fp1/Fp2 均值前置代理 \\|r\\| > {config['ica']['corr_threshold']} 的成分后重建 |
 | 常规 MWF | 全部 {n_channels} 导作为一个 Wiener 组，frequency 模式，无相位门与保护带，取 specific 输出（定义与 TUAB/TUEP/TDbrain 版 ECMAD 分类器的 MWF 基线一致） |
-| xDAWN（同 ECMAD 分组） | 在每个 ECMAD 通道组内用训练窗标签拟合 xDAWN（信号协方差与类原型均按被试等权估计；每组每类 {config['xdawn']['components_per_class_per_group']} 个成分，共 {2 * len(groups) * config['xdawn']['components_per_class_per_group']} 个成分），只用训练折拟合；验证/测试折仅做投影 |
+| xDAWN | 按 ECMAD 的 {len(config['channel_groups'])} 个 channel group 分别拟合监督空间滤波（每组每类 1 个成分，共 {2 * len(config['channel_groups'])} 个成分），只用训练折的干净窗拟合（被试等权），验证/测试折仅做变换；在成分信号上提取与 ECMAD 相同的两条特征线 |
 
 **XGBoost**：使用分类器默认参数，不做任何调参：{xgb_text}；样本权重使每位被试的训练总权重相同。
 被试级概率为窗概率的均值；测试集概率为 {config['split']['folds']} 个折模型概率的均值；分类阈值在开发集 OOF 上按平衡准确率选取后冻结。
 
-**流程定稿说明**：以下三项是在查看任何全队列模型指标之前，依据信号层面的质控确定并冻结的，
+**流程定稿说明**：以下两项是在查看任何全队列模型指标之前，依据信号层面的质控确定并冻结的，
 没有用分类指标做取舍。(1) ICA 在干净窗上拟合 {config['ica']['n_components']} 个成分：在整段记录上拟合时，
-一条含 168 mV 伪迹爆发的记录在干净窗内的“移除功率”达到 Raw 功率的 200 倍。(2) xDAWN 的信号协方差与
-类原型按被试等权估计，与分类器的被试等权样本权重一致。(3) 特征窗取 {prep['window_sec']:g} s 而非 20 s
-（原因见上）。锁定测试集的全队列指标只在流程定稿后评估。
+一条含 168 mV 伪迹爆发的记录在干净窗内的“移除功率”达到 Raw 功率的 200 倍。(2) 特征窗取
+{prep['window_sec']:g} s 而非 20 s（原因见上）。锁定测试集的全队列指标只在流程定稿后评估。
 """)
     sections.append(f"""## 4. 预处理质控
 
@@ -810,14 +818,24 @@ Wiener 类方法（ECMAD、MWF）的滤波器在 20 s 窗上估计，不依赖�
     sections.append("### 两条线的指标汇总（并排，不聚合）\n\n" + wide_summary(metrics) + "\n\n"
                     "![ROC](figures/roc_test.png)\n\n![AUROC](figures/auroc_summary.png)\n")
 
+    if fusion_config["strategy"] == "equal":
+        fusion_note = ("每种方法分别使用开发集受试者的折外预测确定阈值。"
+                       "功率与连接性的概率按固定等权 0.5:0.5 融合。")
+        fused_label = "融合测试 AUROC"
+    else:
+        fusion_note = ("每种方法分别使用开发集受试者的折外预测确定权重和分类阈值。"
+                       "功率与连接性的 AUROC 差值绝对值 d 达到 "
+                       f"{float(fusion_config.get('tau', 0.1)):g}，"
+                       "或配对 bootstrap 95% 区间排除零时，只使用较强管线。"
+                       "其余情况下较弱管线权重为 0.5 × (1 − (d/"
+                       f"{float(fusion_config.get('tau', 0.1)):g})"
+                       f"^{float(fusion_config.get('gamma', 2.0)):g})。")
+        fused_label = "加权测试 AUROC"
     sections.append(
-        "### 概率融合\n\n"
-        "每种方法分别使用开发集受试者的折外预测确定权重和分类阈值。"
-        "功率与连接性的 AUROC 差值绝对值 d 达到 0.1，或配对 bootstrap 95% 区间排除零时，"
-        "只使用较强管线。其余情况下较弱管线权重为 0.5 × (1 − (d/0.1)²)。"
+        "### 概率融合\n\n" + fusion_note +
         "区间用于选择权重，未校正候选搜索偏差。测试集比较仅作描述。\n\n"
         + md_table(["方法", "开发集 ΔAUROC（功率 − 连接性）", "95% 区间", "功率权重",
-                    "连接性权重", "等权测试 AUROC", "加权测试 AUROC"],
+                    "连接性权重", "等权测试 AUROC", fused_label],
                    [[METHOD_LABELS[r.method], fmt(r.auc_difference),
                      f"[{fmt(r.ci_low)}, {fmt(r.ci_high)}]", fmt(r.power), fmt(r.connectivity),
                      fmt(r.equal_test_auroc), fmt(r.auroc)] for r in data["fusion"].itertuples()])
@@ -892,14 +910,15 @@ Wiener 类方法（ECMAD、MWF）的滤波器在 20 s 窗上估计，不依赖�
         exclusion_note = ("**分析队列与数据集一致**。没有被试因干净窗不足或处理失败而被剔除，"
                           "但 4 s 窗、200 µV 的掩码仍会丢弃高伪迹时段，各组被丢弃的窗比例可能不同。")
     nperseg = int(config["wiener_ecmad"]["nperseg"])
-    window_samples = int(round(prep["wiener_window_sec"] * prep["sfreq"]))
+    ecmad_win_sec = float(prep.get("ecmad_epoch_sec", prep["wiener_window_sec"]))
+    window_samples = int(round(ecmad_win_sec * prep["sfreq"]))
     segments = (window_samples - nperseg) // (nperseg // 2) + 1
     group_text = "/".join(str(size) for size in sorted(groups))
     if max(groups) - 1 > segments:
         full_pass = (f"{100 * status.removed_frac_pi.mean():.0f}%"
                      if status is not None and "removed_frac_pi" in status else "较高比例")
         snapshot_note = (
-            f"**大分组的快照数限制**。本布局的 ECMAD 通道组为 {group_text} 导，而 {prep['wiener_window_sec']:g} s 窗、"
+            f"**大分组的快照数限制**。本布局的 ECMAD 通道组为 {group_text} 导，而 {ecmad_win_sec:g} s 窗、"
             f"nperseg {nperseg} 的交叉谱估计在每个频点只有 {segments} 个独立分段；参考道数多于分段数时，"
             f"Wiener 解会把目标道的大部分功率归为相干成分。{guards_text(config)}限制了这一倾向，"
             f"但全通（π rad）下仍平均把 {full_pass} 的 Raw 窗功率归入相干分支（第 4 节）。"
@@ -907,7 +926,7 @@ Wiener 类方法（ECMAD、MWF）的滤波器在 20 s 窗上估计，不依赖�
     else:
         snapshot_note = (
             f"**ECMAD 分组的可辨识性**。本布局的 ECMAD 通道组为 {group_text} 导，参考道数不超过 "
-            f"{max(groups) - 1}，少于 {prep['wiener_window_sec']:g} s 窗内每个频点的 {segments} 个独立分段，"
+            f"{max(groups) - 1}，少于 {ecmad_win_sec:g} s 窗内每个频点的 {segments} 个独立分段，"
             f"Wiener 解不会因快照不足而系统性相消。")
     sections.append("## 11. 解释与局限\n\n"
                     + conclusion(results, test, metrics, extras.get("confound_scores"))
@@ -966,8 +985,7 @@ LIMITATIONS = """
   不是实现错误，但它使 MWF 基线弱于其在长记录、少导联场景下的典型表现。
 - **ICA 的拟合范围与成分数**：ICA 只在通过伪迹掩码的窗上拟合（与脚本 01–07 把剔除伪迹后的 epoch 交给
   `fit_ica` 的做法一致），成分数取平均参考后的数据秩；整段记录上拟合时，个别记录中的大幅伪迹爆发会
-  使分解在干净窗内失效。**ICA 没有 EOG 导联**，用 Fp1/Fp2 均值作眼动代理；**xDAWN 在静息态上没有事件相关电位**，
-  这里把 {window_sec} s 窗当作伪 trial、用诊断标签监督拟合空间滤波器，属于监督基线。
+  使分解在干净窗内失效。**ICA 没有 EOG 导联**，用 Fp1/Fp2 均值作眼动代理。
 - **阈值化指标依赖开发集 OOF 阈值**；样本小时平衡准确率、灵敏度、特异度的波动远大于 AUROC。
 - **下游分类性能是间接指标**。AUROC 的差异说明去噪后任务相关信息的保留程度，不能单独证明
   生理去噪的正确性；功率与连接性特征也不能区分“去除了伪迹”与“去除了脑源信号”。
@@ -1106,12 +1124,19 @@ def interpretation(results, test) -> str:
     return "\n".join(lines)
 
 
-def build(output: Path) -> Path:
+def build(output: Path, fusion_config: dict | None = None) -> Path:
+    from eeg_bg.classifier_protocol import resolve_fusion_config
+
     analysis = analysis_module()
-    data = analysis.run_analysis(output)
-    data["n_boot"] = analysis.N_BOOT
-    candidates = pd.read_csv(output / "summary" / "ecmad_candidates_by_line.csv")
     config = json.loads((output / "run_config.json").read_text())
+    fusion_config = fusion_config or resolve_fusion_config(output)
+    data = analysis.run_analysis(
+        output, strategy=fusion_config["strategy"],
+        tau=float(fusion_config.get("tau", 0.1)),
+        gamma=float(fusion_config.get("gamma", 2.0)))
+    data["n_boot"] = analysis.N_BOOT
+    data["fusion_config"] = fusion_config
+    candidates = pd.read_csv(output / "summary" / "ecmad_candidates_by_line.csv")
     extras = {
         "confound_scores": pd.read_csv(output / "analysis" / "confound_scores.csv"),
         "within_sex": pd.read_csv(output / "analysis" / "within_sex_auroc.csv"),
@@ -1119,11 +1144,26 @@ def build(output: Path) -> Path:
     if (output / "analysis" / "montage_inventory.json").is_file():
         extras["montage"] = json.loads((output / "analysis" / "montage_inventory.json").read_text())
     if (output / "predictions" / "xgb_library_default" / "test_folds.csv").is_file():
-        extras["xgb_default"] = analysis.run_analysis(output, "xgb_library_default")
+        extras["xgb_default"] = analysis.run_analysis(
+            output, "xgb_library_default",
+            strategy=fusion_config["strategy"],
+            tau=float(fusion_config.get("tau", 0.1)),
+            gamma=float(fusion_config.get("gamma", 2.0)))
     smoke = output.name.endswith("_smoke")
     stem = output.name.removesuffix("_smoke")
-    other = stem.replace("_std18", "") if "_std18" in stem else stem + "_std18"
-    sibling = output.with_name(other + ("_smoke" if smoke else ""))
+    if stem.endswith("_mdd18"):
+        siblings = [stem.removesuffix("_mdd18")]
+    elif stem.endswith("_std18"):
+        siblings = [stem.removesuffix("_std18")]
+    else:
+        siblings = [stem + "_mdd18", stem + "_std18"]
+    suffix = "_smoke" if smoke else ""
+    sibling = output.with_name(siblings[0] + suffix)
+    for name in siblings:
+        candidate = output.with_name(name + suffix)
+        if (candidate / "summary" / "metrics_by_line.csv").is_file():
+            sibling = candidate
+            break
     if (sibling / "summary" / "metrics_by_line.csv").is_file():
         state = json.loads((sibling / "summary" / "state.json").read_text())
         extras["layout"] = (
@@ -1156,11 +1196,24 @@ def build(output: Path) -> Path:
 
 def main(output: Path | None = None) -> None:
     if output is None:
+        from eeg_bg.classifier_protocol import FUSION_STRATEGIES
+
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--output", type=Path,
-                            default=ROOT / "results" / "ds004584_ecmad_classifier")
-        output = parser.parse_args().output
-    build(output.expanduser().resolve())
+                            default=ROOT / "results" / "ds004584_ecmad_classifier_mdd18")
+        parser.add_argument("--fusion-strategy", choices=FUSION_STRATEGIES, default=None,
+                            help="Override the fusion strategy frozen in run_config.json")
+        args = parser.parse_args()
+        output, strategy = args.output, args.fusion_strategy
+    else:
+        strategy = None
+    output = output.expanduser().resolve()
+    if strategy is None:
+        build(output)
+    else:
+        from eeg_bg.classifier_protocol import resolve_fusion_config
+
+        build(output, resolve_fusion_config(output, strategy))
 
 
 if __name__ == "__main__":

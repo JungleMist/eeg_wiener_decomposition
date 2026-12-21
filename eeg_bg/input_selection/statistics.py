@@ -11,7 +11,12 @@ from dataclasses import dataclass, replace
 import numpy as np
 from scipy.stats import rankdata
 
-from .fusion import FusionWeights, _weights_from_difference, gated_power_law_weights
+from .fusion import (
+    FusionWeights,
+    _weights_from_difference,
+    equal_weights,
+    gated_power_law_weights,
+)
 
 
 @dataclass(frozen=True)
@@ -246,6 +251,36 @@ def participant_fusion_weights(
     paired = paired_subject_bootstrap(
         labels, power, connectivity, np.arange(len(labels)), n_boot=n_boot,
         seed=seed, strata=labels,
+    )
+    return paired.gated_weights(tau, gamma)
+
+
+def development_fusion_weights(
+    strategy: str,
+    labels,
+    power,
+    connectivity,
+    subjects,
+    *,
+    n_boot: int = 2000,
+    seed: int = 42,
+    tau: float = 0.1,
+    gamma: float = 2.0,
+    strata=None,
+    stratify_classes: bool = False,
+) -> FusionWeights:
+    """Selectable two-line fusion frozen on development predictions.
+
+    ``equal`` uses fixed 0.5:0.5 weights.  ``gated_power_law`` estimates the
+    weights from a paired subject-cluster bootstrap of the two AUROCs.
+    """
+    if strategy == "equal":
+        return equal_weights()
+    if strategy != "gated_power_law":
+        raise ValueError(f"Unsupported fusion strategy: {strategy}")
+    paired = paired_subject_bootstrap(
+        labels, power, connectivity, subjects, n_boot=n_boot, seed=seed,
+        strata=strata, stratify_classes=stratify_classes,
     )
     return paired.gated_weights(tau, gamma)
 

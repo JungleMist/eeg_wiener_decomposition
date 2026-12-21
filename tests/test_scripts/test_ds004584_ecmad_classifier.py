@@ -112,15 +112,25 @@ def test_decompose_multi_rejects_the_coherent_gate(runner):
 
 
 def test_wiener_config_admits_candidates_by_coherence_alone(runner):
-    """Neither ECMAD nor the MWF baseline has a protected band or a cap."""
-    for cfg in (runner.wiener_config(GROUPS, phasegated=True),
-                runner.wiener_config([list(NAMES)], phasegated=False)):
-        wiener = cfg["wiener"]
-        assert wiener["protected_band_hz"] is None
-        assert wiener["filter_magnitude_threshold"] is None
-        assert wiener["coherent_gate_enabled"] is False
-        assert wiener["coherence_threshold"] == 0.15
-        assert wiener["overlap_policy"] == "coherence_weighted"
+    """ECMAD uses origin/ecmad settings (12s, nperseg_sec=3.0, |h|<=50); MWF stays uncapped."""
+    ecmad_cfg = runner.wiener_config(GROUPS, phasegated=True)
+    assert ecmad_cfg["preprocessing"]["epoch_length_sec"] == 12.0
+    assert ecmad_cfg["wiener"]["protected_band_hz"] is None
+    assert ecmad_cfg["wiener"]["filter_magnitude_threshold"] == 50.0
+    assert ecmad_cfg["wiener"]["nperseg_sec"] == 3.0
+    assert ecmad_cfg["wiener"]["nperseg"] == 375
+    assert ecmad_cfg["wiener"]["coherent_gate_enabled"] is False
+    assert ecmad_cfg["wiener"]["coherence_threshold"] == 0.15
+    assert ecmad_cfg["wiener"]["overlap_policy"] == "coherence_weighted"
+
+    mwf_cfg = runner.wiener_config([list(NAMES)], phasegated=False)
+    assert mwf_cfg["preprocessing"]["epoch_length_sec"] == 20.0
+    assert mwf_cfg["wiener"]["protected_band_hz"] is None
+    assert mwf_cfg["wiener"]["filter_magnitude_threshold"] is None
+    assert mwf_cfg["wiener"]["nperseg"] == 500
+    assert mwf_cfg["wiener"]["coherent_gate_enabled"] is False
+    assert mwf_cfg["wiener"]["coherence_threshold"] == 0.15
+    assert mwf_cfg["wiener"]["overlap_policy"] == "coherence_weighted"
 
 
 def test_decompose_multi_keeps_filters_above_the_former_cap(runner, monkeypatch):
@@ -134,15 +144,15 @@ def test_decompose_multi_keeps_filters_above_the_former_cap(runner, monkeypatch)
         gains.append(float(np.max(np.abs(h))))
         return h
 
-    monkeypatch.setattr(runner, "_wiener_filter", inflated)
+    monkeypatch.setattr("eeg_bg.decomposition.multi_phase._wiener_filter", inflated)
     cfg = runner.wiener_config(GROUPS, phasegated=True)
-    _, coherent = runner.decompose_multi(epoch, NAMES, cfg, {"pi": np.pi})["pi"]
-    assert gains and min(gains) > 50.0            # every solved filter broke the old cap
+    uncapped = deepcopy(cfg)
+    uncapped["wiener"]["filter_magnitude_threshold"] = None
+    _, coherent = runner.decompose_multi(epoch, NAMES, uncapped, {"pi": np.pi})["pi"]
+    assert gains and min(gains) > 50.0
     assert np.count_nonzero(coherent.any(axis=1)) > 0
 
-    capped = deepcopy(cfg)
-    capped["wiener"]["filter_magnitude_threshold"] = 50.0
-    _, coherent = runner.decompose_multi(epoch, NAMES, capped, {"pi": np.pi})["pi"]
+    _, coherent = runner.decompose_multi(epoch, NAMES, cfg, {"pi": np.pi})["pi"]
     assert not coherent.any()
 
 
@@ -204,6 +214,33 @@ def test_lines_are_separate_matrices(runner):
     assert component_lines["connectivity"].shape == (3, 280)
 
 
+def test_xdawn_filters_have_one_component_per_class(runner):
+    channels, groups, _ = runner.resolve_layout("std18")
+    rng = np.random.default_rng(2)
+    epochs = rng.normal(size=(20, len(channels), 500))
+    epochs[epochs.shape[0] // 2:] += rng.normal(size=(1, len(channels), 500)) * 3
+    labels = np.r_[np.zeros(10, dtype=int), np.ones(10, dtype=int)]
+    subjects = np.arange(20) % 10 + 10 * labels          # two windows per subject
+    filters = runner.fit_xdawn(epochs, labels, channels, groups, subjects)
+    assert [matrix.shape for matrix, _ in filters] == [(2, len(group)) for group in groups]
+    components = runner.apply_xdawn(epochs, filters)
+    assert components.shape == (20, 2 * len(groups), 500)
+    assert all(np.allclose(np.linalg.norm(matrix, axis=1), 1.0) for matrix, _ in filters)
+    # A subject's weight does not grow with the number of windows it supplies.
+    doubled = np.tile(np.arange(20), 5)
+    repeated = runner.fit_xdawn(epochs[doubled], labels[doubled], channels, groups,
+                                subjects[doubled])
+    for (matrix, _), (again, _) in zip(filters, repeated):
+        np.testing.assert_allclose(matrix, again, atol=1e-9)
+    # Nor does a 200-fold multiplication of the class-0 windows alone.
+    heavy = np.r_[np.arange(20), np.tile(np.arange(10), 200)]
+    skewed = runner.fit_xdawn(epochs[heavy], labels[heavy], channels, groups, subjects[heavy])
+    for (matrix, _), (again, _) in zip(repeated, skewed):
+        np.testing.assert_allclose(matrix, again, atol=1e-9)
+    with pytest.raises(ValueError):
+        runner.fit_xdawn(epochs, np.zeros(20, dtype=int), channels, groups, subjects)
+
+
 def test_artifact_mask_and_window_selection(runner):
     data = np.zeros((3, runner.WINDOW_SAMPLES * 3))
     data[1, runner.WINDOW_SAMPLES + 10] = 150.0
@@ -255,7 +292,7 @@ def test_prepare_record_rebuilds_a_cache_from_earlier_settings(runner, tmp_path,
     with np.load(runner.cache_path(output, "sub-999")) as cache:
         fresh = {key: cache[key] for key in cache.files}
     assert str(fresh["cache_key"]) == runner.cache_version("std18")
-    assert "ds004584-ecmad-classifier-v4-" in runner.cache_version("std18")
+    assert "ds004584-ecmad-branch-v1-" in runner.cache_version("std18")
 
     # Age the cache: the v3 key of the release that still had the protected
     # band and the magnitude cap, plus Wiener banks from those settings.
@@ -308,31 +345,6 @@ def test_xgboost_parameters_are_untuned_defaults(runner):
     assert library["learning_rate"] == 0.3 and library["n_jobs"] == 2
 
 
-def test_xdawn_filters_have_one_component_per_class(runner):
-    channels, groups, _ = runner.resolve_layout("std18")
-    rng = np.random.default_rng(2)
-    epochs = rng.normal(size=(20, len(channels), 500))
-    epochs[epochs.shape[0] // 2:] += rng.normal(size=(1, len(channels), 500)) * 3
-    labels = np.r_[np.zeros(10, dtype=int), np.ones(10, dtype=int)]
-    subjects = np.arange(20) % 10 + 10 * labels          # two windows per subject
-    filters = runner.fit_xdawn(epochs, labels, channels, groups, subjects)
-    assert [matrix.shape for matrix, _ in filters] == [(2, len(group)) for group in groups]
-    components = runner.apply_xdawn(epochs, filters)
-    assert components.shape == (20, 2 * len(groups), 500)
-    assert all(np.allclose(np.linalg.norm(matrix, axis=1), 1.0) for matrix, _ in filters)
-    # A subject's weight does not grow with the number of windows it supplies.
-    doubled = np.tile(np.arange(20), 5)
-    repeated = runner.fit_xdawn(epochs[doubled], labels[doubled], channels, groups,
-                                subjects[doubled])
-    for (matrix, _), (again, _) in zip(filters, repeated):
-        np.testing.assert_allclose(matrix, again, atol=1e-9)
-    # Nor does a 200-fold multiplication of the class-0 windows alone.
-    heavy = np.r_[np.arange(20), np.tile(np.arange(10), 200)]
-    skewed = runner.fit_xdawn(epochs[heavy], labels[heavy], channels, groups, subjects[heavy])
-    for (matrix, _), (again, _) in zip(repeated, skewed):
-        np.testing.assert_allclose(matrix, again, atol=1e-9)
-    with pytest.raises(ValueError):
-        runner.fit_xdawn(epochs, np.zeros(20, dtype=int), channels, groups, subjects)
 
 
 # ---------------------------------------------------------------------------
@@ -342,7 +354,7 @@ def _predictions(rng, n_dev, n_test, folds=5):
     rows = []
     development = np.array_split(np.arange(n_dev), folds)
     for family in ("power", "connectivity"):
-        candidates = ["raw", "ica", "mwf"] + [
+        candidates = ["raw", "ica", "mwf", "xdawn"] + [
             f"ecmad_{tag}_{branch}" for _, tag in
             ((0.02, "0.02"), (0.05, "0.05"), (0.1, "0.1"), (0.3, "0.3"), (0.5, "0.5"),
              (1.0, "1.0"), (np.pi, "pi")) for branch in ("specific", "coherent")]
@@ -369,10 +381,7 @@ def _predictions(rng, n_dev, n_test, folds=5):
         for phase, tag in ((0.02, "0.02"), (0.05, "0.05"), (0.1, "0.1"), (0.3, "0.3"),
                            (0.5, "0.5"), (1.0, "1.0"), (np.pi, "pi"))
         for branch in ("specific", "coherent")])
-    # xDAWN is a single candidate with the same rows as the others.
-    frame = pd.DataFrame(rows)
-    xdawn = frame[frame.candidate.eq("raw")].assign(candidate="xdawn")
-    return pd.concat([frame, xdawn], ignore_index=True), candidates
+    return pd.DataFrame(rows), candidates
 
 
 def test_analysis_reports_each_line_separately(analysis):
@@ -394,11 +403,11 @@ def test_analysis_reports_each_line_separately(analysis):
         assert len(result["labels"]) == 20
         assert set(result["contrasts"].method) == set(analysis.BASELINES)
         assert set(result["contrasts"].metric) == set(analysis.BOOT_METRICS)
-        assert result["fold_auc"].shape == (5, 5)
+        assert result["fold_auc"].shape == (5, len(analysis.METHODS))
         assert len(result["stability"]) == 5
         assert np.isfinite(result["nested_auroc"])
         assert 0 <= result["nested_metrics"]["auroc"] <= 1
-        assert result["confidence"].shape[0] == 5 * len(analysis.BOOT_METRICS)
+        assert result["confidence"].shape[0] == len(analysis.METHODS) * len(analysis.BOOT_METRICS)
         # The bootstrap interval always brackets the point estimate here.
         bounds = result["confidence"]
         for method in analysis.METHODS:
@@ -408,7 +417,7 @@ def test_analysis_reports_each_line_separately(analysis):
     assert {"dev_oof_auroc", "nested_oof_auroc", "test_auroc", "test_auroc_ci95_low",
             "test_auroc_ci95_high", "test_auprc", "test_balanced_accuracy",
             "test_sensitivity", "test_specificity"} <= set(table.columns)
-    assert len(table) == 10
+    assert len(table) == len(analysis.FAMILIES) * len(analysis.METHODS)
 
 
 def test_supplementary_fusion_freezes_oof_weights_and_thresholds(analysis, monkeypatch):
@@ -434,6 +443,40 @@ def test_supplementary_fusion_freezes_oof_weights_and_thresholds(analysis, monke
     results["power"]["dev_ids"].reverse()
     with pytest.raises(ValueError, match="dev_ids"):
         analysis.analyse_fusion(results)
+
+
+def test_equal_fusion_strategy_uses_fixed_weights(analysis, monkeypatch):
+    monkeypatch.setattr(analysis, "N_BOOT", 50)
+    results = {
+        family: dict(
+            dev_ids=list(range(10)), dev_labels=np.tile([0, 1], 5),
+            test_ids=[10, 11, 12, 13], labels=np.array([0, 1, 0, 1]),
+            dev_probabilities={m: np.tile([.2, .8], 5) for m in analysis.METHODS},
+            probabilities={m: np.tile([.7, .3] if family == "power" else [.3, .7], 2)
+                           for m in analysis.METHODS},
+        )
+        for family in analysis.FAMILIES
+    }
+    metrics, pred = analysis.analyse_fusion(results, strategy="equal")
+    assert (metrics.power == 0.5).all() and (metrics.connectivity == 0.5).all()
+    expected = 0.5 * (results["power"]["probabilities"]["ecmad"]
+                      + results["connectivity"]["probabilities"]["ecmad"])
+    np.testing.assert_allclose(pred.ecmad.to_numpy(), expected)
+    with pytest.raises(ValueError, match="fusion strategy"):
+        analysis.analyse_fusion(results, strategy="unknown")
+
+
+def test_fusion_strategy_resolves_from_run_config(tmp_path):
+    from eeg_bg.classifier_protocol import resolve_fusion_config
+
+    assert resolve_fusion_config(tmp_path)["strategy"] == "gated_power_law"
+    (tmp_path / "run_config.json").write_text(json.dumps(
+        {"fusion": {"strategy": "equal", "tau": 0.2, "gamma": 3.0}}))
+    assert resolve_fusion_config(tmp_path) == {
+        "strategy": "equal", "tau": 0.2, "gamma": 3.0}
+    assert resolve_fusion_config(tmp_path, "gated_power_law")["strategy"] == "gated_power_law"
+    with pytest.raises(ValueError, match="fusion strategy"):
+        resolve_fusion_config(tmp_path, "unknown")
 
 
 def test_analysis_rejects_a_wrong_search_space(analysis):
@@ -463,7 +506,7 @@ def test_report_tables_do_not_fuse_the_lines(analysis):
     assert "平均" not in wide and "融合" not in wide
     for family, result in results.items():
         text = report.method_table(result, {method: 10 for method in analysis.METHODS})
-        assert text.count("\n") == 6                # header, rule and five method rows
+        assert text.count("\n") == len(analysis.METHODS) + 1  # header, rule and method rows
         assert "combo" not in text
         contrast = report.contrast_table(result)
         assert all(name in contrast for name in ("ΔAUROC", "Holm p", "DeLong", "McNemar"))
