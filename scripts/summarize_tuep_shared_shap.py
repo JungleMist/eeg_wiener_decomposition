@@ -1,4 +1,4 @@
-"""Aggregate held-out SHAP values across the TUEP shared 10-fold XGBoost run.
+"""Aggregate held-out SHAP values across a TUEP or TUAB shared 10-fold XGBoost run.
 
 Reads each fold's ``shap.npz`` plus its epoch index, aligns features by name and
 windows by ``evaluation_id``, and reports per-fold and per-config summaries.
@@ -92,6 +92,8 @@ def read_folder(path, phase, condition, fold, expected_fold):
         raise ValueError(f"SHAP shape {values.shape} does not match {len(index)} windows in {path}")
     if not np.isfinite(values).all() or not np.isfinite(additivity):
         raise ValueError(f"Non-finite SHAP values in {path}")
+    if additivity > 0.01:
+        raise ValueError(f"TreeSHAP additivity error exceeds tolerance in {path}")
     if not index["evaluation_id"].map(expected_fold).eq(fold).all():
         raise ValueError(f"Fold {fold} contains windows held out by another fold in {path}")
 
@@ -113,10 +115,14 @@ def read_folder(path, phase, condition, fold, expected_fold):
 
 
 def summarize(root, output, top_n):
+    run = json.loads((root / "run.json").read_text())
+    dataset = run["configs"]["raw"]["dataset"]["active"]
+    positive = {"tuab": "normal", "tuep": "control"}[dataset]
     folds_meta = pd.read_csv(root / "patient_folds.csv", dtype={"evaluation_id": str})
     expected_fold = dict(zip(folds_meta["evaluation_id"], folds_meta["outer_fold"], strict=True))
 
     detail, globals_, blocks, manifest = [], [], [], {"configs": [], "fold_additivity_max": 0.0}
+    manifest.update(dataset=dataset, positive_class=positive)
     index_rows = []
     for phase, condition, paths in discover(root):
         scopes = {"method": METHOD, "phase": phase, "condition": condition}
@@ -149,6 +155,8 @@ def summarize(root, output, top_n):
         patients = np.concatenate(patient_order)
         if len(np.unique(patients)) != len(patients):
             raise ValueError(f"Patients are explained by more than one fold for {phase}/{condition}")
+        if set(patients) != set(expected_fold):
+            raise ValueError(f"Incomplete patient coverage for {phase}/{condition}")
         rows_abs = np.concatenate(patient_abs)
         rows_signed = np.concatenate(patient_signed)
         counts = np.concatenate(patient_counts)
@@ -224,8 +232,11 @@ def summarize(root, output, top_n):
         _phase=top["phase"].map(phase_order), _condition=top["condition"].map(condition_order)
     ).sort_values(["_phase", "_condition", "rank"]).drop(
         columns=["_phase", "_condition"]).reset_index(drop=True)
-    top["direction"] = np.where(top["mean_shap"] > 0, "raises control log-odds",
-                                "lowers control log-odds")
+    top["direction"] = np.select(
+        [top["mean_shap"] > 0, top["mean_shap"] < 0],
+        [f"raises {positive} log-odds", f"lowers {positive} log-odds"],
+        default="zero mean attribution",
+    )
 
     consensus = cross_phase_consensus(global_table)
     manifest["feature_alignment"] = "SHAP names identical in content and order across all 10 folds"
@@ -275,13 +286,15 @@ def cross_phase_consensus(global_table):
 
 
 def write_report(output, detail, global_table, top, block_table, consensus, manifest):
-    lines = ["# TUEP shared 10-fold XGBoost — held-out SHAP summary", ""]
+    dataset = manifest["dataset"].upper()
+    positive = manifest["positive_class"]
+    lines = [f"# {dataset} shared 10-fold XGBoost — held-out SHAP summary", ""]
     total_windows = manifest["configs"][0]["windows"]
     total_patients = manifest["configs"][0]["patients"]
     lines += [
         f"{len(manifest['configs'])} configs × {FOLD_COUNT} folds. Every config reuses the same "
         f"{total_windows:,} held-out windows from {total_patients} patients, each patient held out "
-        f"once. SHAP explains control log-odds (positive class: control).",
+        f"once. SHAP explains {positive} log-odds (positive class: {positive}).",
         "",
         "## Method",
         "",
@@ -333,7 +346,7 @@ def write_report(output, detail, global_table, top, block_table, consensus, mani
                      + " | ".join(f"{row.get(block, 0.0):.1%}" for block in BLOCK_ORDER) + " |")
 
     lines += ["", "## Features with no attribution", "",
-              "A feature with exactly zero mean |SHAP| was never used by any tree in any fold.", "",
+              "These features had zero attribution on all held-out windows.", "",
               "| Phase | Input | Zero-SHAP features | Of total | Zero in coherence block |",
               "|---|---|---:|---:|---:|"]
     for (phase, condition), values in global_table.groupby(["phase", "condition"], sort=False):
@@ -345,7 +358,7 @@ def write_report(output, detail, global_table, top, block_table, consensus, mani
         ["phase", "condition"])["mean_abs_shap"].max()
     silent = coherence_only[coherence_only == 0]
     if len(silent):
-        lines += ["", "The `coherence` block never contributed a split in "
+        lines += ["", "The `coherence` block had zero held-out attribution in "
                   + ", ".join(f"`{phase}/{condition}`" for phase, condition in silent.index)
                   + ". A block that is exactly zero in every fold is consistent with a constant or "
                   "degenerate feature block, so check feature variance in those inputs before "
@@ -390,6 +403,13 @@ def write_report(output, detail, global_table, top, block_table, consensus, mani
     (output / "report.md").write_text("\n".join(lines) + "\n")
 
 
+def build_report(root, output=None, top_n=20):
+    output = output or root / "shap_fold_summary"
+    tables = summarize(root, output, top_n)
+    write_report(output, *tables)
+    return tables
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     root = Path(__file__).resolve().parents[1] / "results" / "tuep_shared_10fold_xgboost"
@@ -398,8 +418,7 @@ def main():
     parser.add_argument("--top-n", type=int, default=20)
     args = parser.parse_args()
     output = args.output_dir or args.results_dir / "shap_fold_summary"
-    tables = summarize(args.results_dir, output, args.top_n)
-    write_report(output, *tables)
+    tables = build_report(args.results_dir, output, args.top_n)
     detail, global_table, top, blocks, consensus, manifest = tables
     print(f"wrote {len(detail):,} fold rows and {len(global_table):,} global rows to {output}")
     for config in manifest["configs"]:

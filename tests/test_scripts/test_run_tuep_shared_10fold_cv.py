@@ -66,3 +66,40 @@ def test_extension_rejects_manifest_without_raw_config():
     current = make_meta(make_configs(("raw", "0.01", "pi")), code="current-code")
     assert not runner.stage_extension_approved(existing, current, ["legacy-code"])
     assert not runner.stage_extension_approved({"configs": None}, current, ["legacy-code"])
+
+
+def test_xgboost_launchers_resolve_all_stages_without_band_or_power_gate(tmp_path, monkeypatch):
+    import math
+    import os
+    import subprocess
+
+    # Exercise bash forwarding and the real CLI parser without loading EEG.
+    stub = tmp_path / "conda"
+    stub.write_text('#!/bin/bash\nprintf "%s\\n" "$@" > "$PWD/args"\n')
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.chdir(tmp_path)
+    observed = []
+
+    def inspect(args, output, cache, status):
+        configs = runner.stage_configs(args, output, cache)
+        assert set(configs) == set(runner.STAGES)
+        assert args.methods == ("xgboost",)
+        for stage, cfg in configs.items():
+            assert cfg["dataset"]["active"] == args.dataset
+            assert cfg["wiener"]["protected_band_hz"] is None
+            assert cfg["wiener"]["coherent_gate_enabled"] is False
+            assert cfg["preprocessing"]["artifact_threshold_uv"] == 200
+            expected = {"raw": 0.01, "pi": math.pi}.get(stage, stage)
+            assert cfg["wiener"]["phase_gate_threshold_rad"] == float(expected)
+        observed.append(args.dataset)
+
+    monkeypatch.setattr(runner, "run", inspect)
+    for dataset in ("tuab", "tuep"):
+        script = runner.ROOT / "scripts" / f"run_{dataset}_shared_10fold_xgboost.sh"
+        subprocess.run(["bash", str(script), dataset, "--data-dir", str(tmp_path),
+                        "--cache-dir", str(tmp_path / "cache")], check=True)
+        argv = (tmp_path / "args").read_text().splitlines()
+        monkeypatch.setattr(sys, "argv", argv[argv.index("-u") + 1:])
+        assert runner.main() == 0
+    assert observed == ["tuab", "tuep"]

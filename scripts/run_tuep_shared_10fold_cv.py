@@ -403,7 +403,7 @@ def stage_extension_approved(existing, run_meta, approved_code):
     )
 
 
-def load_run(args, output, cache, device):
+def stage_configs(args, output, cache):
     configs = {
         name: load_config(ROOT / "configs" / config)
         for name, config in {"raw": PHASES["0.01"], **PHASES}.items()
@@ -415,6 +415,8 @@ def load_run(args, output, cache, device):
             cfg["dataset"] = tuab
     raw = configs["raw"]
     for stage, cfg in configs.items():
+        if args.disable_band_and_power_gates:
+            cfg["wiener"].update(protected_band_hz=None, coherent_gate_enabled=False)
         cfg["paths"].update(
             data_root=str(args.data_dir),
             cache_dir=str(cache / stage),
@@ -424,6 +426,12 @@ def load_run(args, output, cache, device):
             raise ValueError(f"Shared {args.dataset.upper()} preparation differs for {stage}")
         if cfg["channels"]["standard_19"] != raw["channels"]["standard_19"]:
             raise ValueError(f"Channel order differs for {stage}")
+    return configs
+
+
+def load_run(args, output, cache, device):
+    configs = stage_configs(args, output, cache)
+    raw = configs["raw"]
     index = build_recording_index(raw)
     if index.empty:
         raise ValueError(f"No {args.dataset.upper()} EDFs discovered in {args.data_dir}")
@@ -592,6 +600,11 @@ def run(args, output, cache, status):
 
     progress(output, status, step="summary", phase=None, method=None, condition=None, fold=None)
     summarize(output, windows, plan, STAGES, args.methods, N_FOLDS, dataset=args.dataset)
+    if args.methods == ("xgboost",):
+        from summarize_tuep_shared_shap import build_report
+
+        progress(output, status, step="shap_fold_summary")
+        build_report(output)
     owner.unlink()
     cache.rmdir()
     progress(output, status, state="completed", step="done")
@@ -604,6 +617,8 @@ def main():
     parser.add_argument("--dataset", choices=("tuep", "tuab"), default="tuep")
     parser.add_argument("--models", choices=("all", "xgboost"), default="all",
                         help="run both EEGNet and XGBoost (default), or XGBoost only")
+    parser.add_argument("--disable-band-and-power-gates", action="store_true",
+                        help="disable ECMAD protected band and coherent amplitude gate across phases")
     parser.add_argument("--data-dir", type=Path,
                         help="dataset root (default: configs/default.yaml or configs/tuab.yaml)")
     parser.add_argument("--cache-dir", type=Path,

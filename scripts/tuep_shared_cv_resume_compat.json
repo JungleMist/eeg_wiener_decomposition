@@ -1,10 +1,21 @@
 {
   "current": {
-    "scripts/run_tuep_shared_10fold_cv.py": "a8c150c8e32b51f99604dd4c3ecabc6fd86b5cb67e53ad9c97a279957758cfb2",
+    "scripts/run_tuep_shared_10fold_cv.py": "87c53e6a3eb31d40f353985e9d4f9bb649661450f05a1dd476bb7c55cafa237a",
     "scripts/tuep_shared_cv_data.py": "6574159fd82dc3e8247ecb0c8bcfd75190db408338ddd3f89713847c388a3ea7",
     "scripts/23_train_tuep_component_eegnet.py": "6af62e86b9d73eb904d71cf3d605c6e98d97aeb5b9196cd62668ccd4765e9eff"
   },
   "previous": [
+    {
+      "datasets": [
+        "tuep",
+        "tuab"
+      ],
+      "sources": {
+        "scripts/run_tuep_shared_10fold_cv.py": "a8c150c8e32b51f99604dd4c3ecabc6fd86b5cb67e53ad9c97a279957758cfb2",
+        "scripts/tuep_shared_cv_data.py": "6574159fd82dc3e8247ecb0c8bcfd75190db408338ddd3f89713847c388a3ea7",
+        "scripts/23_train_tuep_component_eegnet.py": "6af62e86b9d73eb904d71cf3d605c6e98d97aeb5b9196cd62668ccd4765e9eff"
+      }
+    },
     {
       "datasets": [
         "tuep",

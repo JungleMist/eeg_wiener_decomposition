@@ -55,3 +55,33 @@ def test_cross_phase_consensus_counts_phases_per_family():
     assert leader["mean_rank"] == 2.0
     assert leader["best_phase"] == "0.01"
     assert np.isnan(leader["rank_0.5"])  # a phase absent from the family stays missing
+
+
+def test_full_shap_reports_use_manifest_positive_class(tmp_path):
+    import json
+
+    folds = range(1, 11)
+    pd.DataFrame({"evaluation_id": [f"p{i}" for i in folds], "outer_fold": folds}).to_csv(
+        tmp_path / "patient_folds.csv", index=False)
+    for phase in summary.PHASES:
+        for condition in (["raw"] if phase == "raw" else summary.SCALES[1:]):
+            for i in folds:
+                path = tmp_path / phase / "xgboost" / condition / f"fold_{i:02d}"
+                path.mkdir(parents=True)
+                pd.DataFrame({"evaluation_id": [f"p{i}"], "record_cache_id": [f"r{i}"],
+                              "epoch_start_sample": [0]}).to_csv(
+                    path / "test_epoch_predictions.csv", index=False)
+                prefix = "specific::" if condition == "specific_coherent" else ""
+                np.savez(path / "shap.npz", values=[[float(i), -float(i)]],
+                         names=[prefix + "FP1_alpha_power", prefix + "coh_FP1_FP2_alpha"],
+                         max_additivity_error=1e-6)
+    for dataset, positive in (("tuab", "normal"), ("tuep", "control")):
+        run = {"configs": {"raw": {"dataset": {"active": dataset}}}}
+        (tmp_path / "run.json").write_text(json.dumps(run))
+        summary.build_report(tmp_path)
+        output = tmp_path / "shap_fold_summary"
+        report = (output / "report.md").read_text()
+        assert dataset.upper() in report and f"positive class: {positive}" in report
+        top = pd.read_csv(output / "top_features_by_config.csv")
+        assert set(top.direction) == {f"{verb} {positive} log-odds" for verb in ("raises", "lowers")}
+        assert len(pd.read_csv(output / "fold_patient_index.csv")) == 190
