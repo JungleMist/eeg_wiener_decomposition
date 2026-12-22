@@ -103,3 +103,57 @@ def test_xgboost_launchers_resolve_all_stages_without_band_or_power_gate(tmp_pat
         monkeypatch.setattr(sys, "argv", argv[argv.index("-u") + 1:])
         assert runner.main() == 0
     assert observed == ["tuab", "tuep"]
+
+
+def test_all_phase_files_cover_canonical_targets():
+    import pytest
+    for path in runner.ROOT.glob("configs/tu*_phase*.yaml"):
+        cfg = runner.load_config(path)
+        runner.validate_layout(cfg)
+        cfg["channels"]["channel_groups"][0][-1] = "FZ"
+        with pytest.raises(ValueError, match="noncanonical"):
+            runner.validate_layout(cfg)
+
+
+def test_distinguish_missing_electrode_from_failed_lookup():
+    import pytest
+    import tuep_shared_cv_data as data
+    cfg = runner.load_config(runner.ROOT / "configs/tuep_phase001.yaml")
+    groups = ["-".join(g) for g in cfg["channels"]["channel_groups"]]
+    channels = cfg["channels"]["standard_19"]
+    window = dict(candidate_keys=[groups[0]+"::FP1"], group_gate_keys=groups,
+                  candidate_status=[data.CANDIDATE_MISSING_CHANNEL])
+    diagnostics = {"window_diagnostics": [window]}
+    with pytest.raises(ValueError, match="unresolved ECMAD"):
+        data.check_group_resolution(cfg, channels, diagnostics, "test")
+    data.check_group_resolution(cfg, [ch for ch in channels if ch != "Fz"], diagnostics, "test")
+
+
+def test_coverage_on_continuous_decomposition_and_resume(tmp_path, monkeypatch):
+    import numpy as np
+    import pandas as pd
+    import pytest
+    import tuep_shared_cv_data as data
+
+    cfg = runner.load_config(runner.ROOT / "configs/tuep_phase01.yaml")
+    cfg["wiener"].update(protected_band_hz=None, coherent_gate_enabled=False)
+    channels = cfg["channels"]["standard_19"]
+    rng = np.random.default_rng(42)
+    x = rng.normal(size=(19, 2500)) + rng.normal(size=2500)
+    monkeypatch.setattr(data, "load_edf", lambda *args: (x, channels, 125.))
+    row = dict(record_cache_id="r", edf_path="r.edf", evaluation_id="e",
+               patient_id="p", recording_id="r", label=0, class_name="epilepsy")
+    def prepare(stage, frozen):
+        return data.prepare_epochs([row], cfg, stage, tmp_path/stage, frozen, 1,
+                                   coverage_path=tmp_path/(stage+".csv"))
+    w = prepare("raw", None)
+    for _ in range(2):
+        pd.testing.assert_frame_equal(w, prepare("0.1", w))
+        report = pd.read_csv(tmp_path/"0.1.csv")
+        assert list(report.channel) == channels
+        assert (report.nonflat_epochs == 1).all() and (report.active_recordings == 1).all()
+    with np.load(tmp_path/"0.1/r.npz") as banks:
+        np.testing.assert_allclose(banks["specific"][0]+banks["coherent"][0], x, atol=1e-6)
+    x[0] = 0
+    with pytest.raises(ValueError, match="flat.*FP1"):
+        prepare("0.1-flat", w)

@@ -90,3 +90,18 @@ def test_connectivity_missing_channel():
     assert not np.all(out[:10] == 0.0)
     # All other pairs involve at least one absent channel — should be zero
     assert np.all(out[10:] == 0.0)
+
+
+@pytest.mark.parametrize("left,right", [(0., None), (None, 0.), (0., 0.), (2., None)])
+def test_flat_pair_has_no_phase_or_asymmetry(random_epoch, left, right):
+    from eeg_bg.features.asymmetry import hemispheric_asymmetry
+
+    original = connectivity_features(random_epoch, _STANDARD_19)
+    for name, value in zip(ALL_PAIRS[0], (left, right)):
+        if value is not None:
+            random_epoch[_STANDARD_19.index(name)] = value
+    updated = connectivity_features(random_epoch, _STANDARD_19)
+    np.testing.assert_array_equal(updated[:10], 0)
+    np.testing.assert_array_equal(updated[10:], original[10:])
+    asym = hemispheric_asymmetry(random_epoch, _STANDARD_19, SFREQ)
+    np.testing.assert_array_equal(asym[:5], 0)

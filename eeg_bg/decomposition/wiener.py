@@ -194,12 +194,12 @@ def _max_target_ref_coherence(
     freq_mask: np.ndarray,
 ) -> float:
     """Max band coherence between one target channel and its group references."""
-    if not np.any(freq_mask):
+    if not np.any(freq_mask) or np.ptp(group_data[target_idx]) == 0:
         return 0.0
 
     max_coh = 0.0
     for ref_idx in range(group_data.shape[0]):
-        if ref_idx == target_idx:
+        if ref_idx == target_idx or np.ptp(group_data[ref_idx]) == 0:
             continue
         _, coh = scipy_coherence(
             group_data[target_idx],
@@ -207,7 +207,9 @@ def _max_target_ref_coherence(
             fs=sfreq,
             nperseg=nperseg,
         )
-        max_coh = max(max_coh, float(np.nanmax(coh[freq_mask])))
+        valid = freq_mask & np.isfinite(coh)
+        if valid.any():
+            max_coh = max(max_coh, float(np.max(coh[valid])))
     return max_coh
 
 

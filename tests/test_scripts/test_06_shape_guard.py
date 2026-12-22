@@ -6,7 +6,8 @@ import pytest
 from pathlib import Path
 
 
-def test_shape_guard_raises_on_wrong_dim(tmp_path, monkeypatch):
+@pytest.mark.parametrize("schema", ["current", "unversioned", "stale"])
+def test_shape_guard_raises_on_wrong_dim(tmp_path, schema):
     """_load_or_extract_features raises ValueError when cached dims mismatch."""
     from eeg_bg.features.extraction import FEATURE_NAMES
 
@@ -15,10 +16,6 @@ def test_shape_guard_raises_on_wrong_dim(tmp_path, monkeypatch):
     feat_dir.mkdir()
     wrong_dim = len(FEATURE_NAMES) + 1
     stale_path = feat_dir / "raw_train.npz"
-    np.savez(stale_path,
-             X=np.zeros((3, wrong_dim), dtype=np.float64),
-             y=np.array([0, 0, 1], dtype=np.int64),
-             subject_ids=np.array(["s1", "s1", "s2"], dtype=object))
 
     # Import the guard function from the script
     import importlib.util
@@ -27,7 +24,12 @@ def test_shape_guard_raises_on_wrong_dim(tmp_path, monkeypatch):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    with pytest.raises(ValueError, match="--force"):
+    from eeg_bg.features.profiles import PROFILES
+    current = mod._feature_schema_hash(PROFILES["base211"], 125., 250, (0.5, 40.), None, "tuep")
+    extras = {} if schema == "unversioned" else dict(schema_hash=current if schema == "current" else schema)
+    np.savez(stale_path, X=np.zeros((3, wrong_dim if schema == "current" else len(FEATURE_NAMES))),
+             y=np.array([0, 0, 1]), subject_ids=np.array(["s1", "s1", "s2"]), **extras)
+    with pytest.raises(ValueError, match="dims" if schema == "current" else "schema hash mismatch"):
         mod._load_or_extract_features(
             cache_root=tmp_path,
             feature_cache_dir=feat_dir,

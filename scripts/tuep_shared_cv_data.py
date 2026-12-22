@@ -11,6 +11,8 @@ import pandas as pd
 from sklearn.model_selection import StratifiedKFold, StratifiedShuffleSplit
 from threadpoolctl import threadpool_limits
 
+from eeg_bg.decomposition.wiener import CANDIDATE_MISSING_CHANNEL
+from eeg_bg.features._constants import _STANDARD_19
 from eeg_bg.features.profiles import PROFILES
 from eeg_bg.io.dataset import get_recording_intervals
 from eeg_bg.io.edf_reader import load_edf
@@ -32,12 +34,39 @@ SEED = 42
 N_FOLDS = 10
 
 
+def validate_layout(cfg):
+    """The shared experiment promises the same 19 targets as base211_conn80."""
+    layout = cfg["channels"]
+    if layout["standard_19"] != _STANDARD_19:
+        raise ValueError("Shared CV requires the canonical base211_conn80 channel order")
+    groups = layout["channel_groups"]
+    for group in groups:
+        if len(group) < 2 or len(set(group)) != len(group) or not set(group) <= set(_STANDARD_19):
+            raise ValueError(f"Invalid or noncanonical ECMAD group: {group}")
+    missing = set(_STANDARD_19).difference(*groups)
+    if missing or layout.get("passthrough"):
+        raise ValueError(f"Shared CV requires full ECMAD coverage, missing={sorted(missing)}")
+
+
+def check_group_resolution(cfg, channels, diagnostics, record):
+    # Real TUEP recordings may lack electrodes. Only those groups may be
+    # reported as missing. A closed gate or low coherence is a separate status.
+    complete = {"-".join(g) for g in cfg["channels"]["channel_groups"] if set(g) <= set(channels)}
+    for window in diagnostics["window_diagnostics"]:
+        missing = {key.split("::")[0] for key, status in
+                   zip(window["candidate_keys"], window["candidate_status"], strict=True)
+                   if status == CANDIDATE_MISSING_CHANNEL}
+        failed = (complete - set(window["group_gate_keys"])) | (complete & missing)
+        if failed:
+            raise ValueError(f"{record}: unresolved ECMAD groups despite present channels: {sorted(failed)}")
+
+
 def prepare_record(job):
     row, cfg, stage, frozen, root = job
     path = root / f"{row['record_cache_id']}.npz"
     if path.is_file():
         with np.load(path, allow_pickle=False) as data:
-            return data["epoch_start_samples"], data["epoch_segment_indices"]
+            return data["epoch_start_samples"], data["epoch_segment_indices"], data["coverage"]
 
     # Preprocess and cut one recording at a time to keep continuous waveforms off disk.
     source, channels, sfreq = load_edf(Path(row["edf_path"]), cfg)
@@ -47,6 +76,7 @@ def prepare_record(job):
     threshold = float(cfg["preprocessing"]["artifact_threshold_uv"])
     starts, segment_ids, raw = [], [], []
     specific, coherent = [], []
+    active_union = set()
     for segment, (first, last) in enumerate(segments):
         candidates = np.arange(first, last - size + 1, size)
         if stage == "raw":
@@ -74,8 +104,10 @@ def prepare_record(job):
         result, diagnostics = wiener_continuous_raw(
             recorded, cfg, subject_id=f"{row['record_cache_id']}:{segment}",
         )
+        check_group_resolution(cfg, channels, diagnostics, row["record_cache_id"])
         local = result.get_data() * 1e6
         active = continuous._active_channels(diagnostics)
+        active_union.update(active)
         for index, name in enumerate(channels):
             if name not in active:
                 local[index] = signal[index]
@@ -96,11 +128,19 @@ def prepare_record(job):
         if not np.isfinite(array).all():
             raise ValueError(f"Nonfinite {name} EEG in {row['edf_path']}")
         blocks[name] = epochs_io._expand_channels(array, channels, standard)
+    # Keep compact per-record evidence across cache resumes. Count on the
+    # actual frozen epochs, after float32 subtraction and channel expansion.
+    observed = blocks["raw" if stage == "raw" else "coherent"]
+    coverage = np.array([
+        [ch in channels for ch in standard],
+        [ch in active_union for ch in standard],
+        np.count_nonzero(np.ptp(observed, axis=2) > 0, axis=0),
+    ], dtype=np.int64)
     continuous._atomic_npz(
-        path, **blocks, epoch_start_samples=starts, epoch_start_sec=starts / sfreq,
+        path, **blocks, coverage=coverage, epoch_start_samples=starts, epoch_start_sec=starts / sfreq,
         epoch_segment_indices=segment_ids,
     )
-    return starts, segment_ids
+    return starts, segment_ids, coverage
 
 
 def extract_features(job):
@@ -150,7 +190,7 @@ def collect_jobs(results, total, label):
     return collected
 
 
-def prepare_epochs(records, cfg, stage, root, windows, workers):
+def prepare_epochs(records, cfg, stage, root, windows, workers, *, coverage_path):
     root.mkdir(parents=True, exist_ok=True)
     frozen = {}
     if windows is not None:
@@ -160,8 +200,10 @@ def prepare_epochs(records, cfg, stage, root, windows, workers):
     jobs = [(row, cfg, stage, frozen.get(row["record_cache_id"]), root) for row in records]
     results = run_record_jobs(prepare_record, jobs, workers, "Preprocessing / epoch generation")
     frames = []
-    for row, (starts, segments) in zip(records, results, strict=True):
+    counts = np.zeros((3, len(_STANDARD_19)), dtype=np.int64)
+    for row, (starts, segments, coverage) in zip(records, results, strict=True):
         if len(starts):
+            counts += coverage
             frames.append(pd.DataFrame({
                 **{key: row[key] for key in ("evaluation_id", "patient_id", "recording_id",
                                             "record_cache_id", "class_name", "label")},
@@ -174,6 +216,16 @@ def prepare_epochs(records, cfg, stage, root, windows, workers):
         raise ValueError("Duplicate window identity")
     if windows is not None:
         pd.testing.assert_frame_equal(current, windows, check_dtype=False)
+    audit = pd.DataFrame({
+        "channel": _STANDARD_19, "recordings": len(frames), "present_recordings": counts[0],
+        "epochs": len(current), "nonflat_epochs": counts[2],
+    })
+    if stage != "raw":
+        audit["active_recordings"] = counts[1]
+    continuous._atomic_dataframe(audit, coverage_path)
+    silent = audit.loc[audit.nonflat_epochs == 0, "channel"].tolist()
+    if silent:
+        raise ValueError(f"{stage}: channels flat across all retained epochs: {silent}. See {coverage_path}")
     return current
 
 

@@ -72,7 +72,7 @@ def connectivity_features(
     np.ndarray
         Shape ``(80,)``, dtype float64.
         Layout: for each pair in ``ALL_PAIRS``, for each band in ``BANDS``,
-        ``[coherence, PLV]``.  Absent-channel pairs → 10 zeros.
+        ``[coherence, PLV]``.  Absent or flat channel pairs → 10 zeros.
     """
     return connectivity_features_for_layout(epoch, ch_names, sfreq, _STANDARD_19, ALL_PAIRS, nperseg)
 
@@ -130,7 +130,9 @@ def connectivity_features_for_layout(
         filtered = sosfiltfilt(sos, epoch_std, axis=1)  # (n_std, n_times)
         phases[band_name] = np.angle(hilbert(filtered, axis=1))  # (n_std, n_times)
 
-    # ── Pair absent mask ──────────────────────────────────────────────────────
+    # Zero-filled or flat traces have no phase. angle(0) would otherwise
+    # produce PLV=1 for two silent channels or a single-sided phase statistic.
+    present &= np.ptp(epoch_std, axis=1) > 0
     pair_present = present[left_indices] & present[right_indices]
 
     # ── Compute per-band coh and plv arrays ──────────────────────────────────

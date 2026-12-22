@@ -90,15 +90,16 @@ def hemispheric_asymmetry(
     np.ndarray
         Shape ``(5 * len(pairs),)``, dtype float64.  With the default pairs,
         feature order matches :data:`ASYMMETRY_NAMES`.  Any pair where one or
-        both electrodes are absent yields five zeros (one per band).
+        both electrodes are absent or flat yields five zeros (one per band).
     """
     ch_map = {name: i for i, name in enumerate(ch_names)}
     features: list[float] = []
     for left, right in pairs:
         left_idx  = ch_map.get(left)
         right_idx = ch_map.get(right)
-        if left_idx is None or right_idx is None:
-            # One or both electrodes absent — zero-pad all bands
+        if (left_idx is None or right_idx is None
+                or np.ptp(epoch[left_idx]) == 0 or np.ptp(epoch[right_idx]) == 0):
+            # Zero-filled sides otherwise create artificial +/-1 asymmetry.
             features.extend([0.0] * len(BANDS))
             continue
 

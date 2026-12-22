@@ -25,7 +25,7 @@ from eeg_bg.config.settings import load_config
 from eeg_bg.io.dataset import build_recording_index
 from tuep_shared_cv_data import (
     COMBO, COMPONENTS, N_FOLDS, PHASES, PROFILE, SEED, WINDOW_KEY, continuous,
-    extract_features, feature_matrix, prepare_epochs, run_record_jobs, split_patients,
+    extract_features, feature_matrix, prepare_epochs, run_record_jobs, split_patients, validate_layout,
 )
 
 
@@ -415,6 +415,7 @@ def stage_configs(args, output, cache):
             cfg["dataset"] = tuab
     raw = configs["raw"]
     for stage, cfg in configs.items():
+        validate_layout(cfg)
         if args.disable_band_and_power_gates:
             cfg["wiener"].update(protected_band_hz=None, coherent_gate_enabled=False)
         cfg["paths"].update(
@@ -424,8 +425,8 @@ def stage_configs(args, output, cache):
         )
         if any(cfg[key] != raw[key] for key in ("dataset", "preprocessing")):
             raise ValueError(f"Shared {args.dataset.upper()} preparation differs for {stage}")
-        if cfg["channels"]["standard_19"] != raw["channels"]["standard_19"]:
-            raise ValueError(f"Channel order differs for {stage}")
+        if cfg["channels"]["channel_groups"] != raw["channels"]["channel_groups"]:
+            raise ValueError(f"Channel groups differ for {stage}")
     return configs
 
 
@@ -477,6 +478,8 @@ def load_run(args, output, cache, device):
     run_meta["code"] = digest(sources)
     fingerprint = digest(run_meta)
     manifest = output / "run.json"
+    if not manifest.exists() and any((output / name).exists() for name in (*STAGES, "windows.csv", "patient_folds.csv")):
+        raise ValueError("Existing experiment artifacts without run.json. Use a new output directory.")
     if manifest.is_file() and read_json(manifest)["fingerprint"] != fingerprint:
         existing = read_json(manifest)
         for previous in previous_sources(sources, args.dataset):
@@ -501,6 +504,7 @@ def run(args, output, cache, status):
 
     device = resolve_device(args.device)
     configs, records, fingerprint = load_run(args, output, cache, device)
+    progress(output, status, state="running", step="cache_validation")
     try:
         cache.mkdir(parents=True, exist_ok=True)
     except PermissionError as error:
@@ -555,7 +559,8 @@ def run(args, output, cache, status):
         waveforms = stage_cache / "epochs"
         features = stage_cache / "features"
         progress(output, status, phase=stage, step="preprocessing_and_epochs", method=None, condition=None, fold=None)
-        current = prepare_epochs(records, cfg, stage, waveforms, windows, args.workers)
+        current = prepare_epochs(records, cfg, stage, waveforms, windows, args.workers,
+                                 coverage_path=stage_output / "channel_coverage.csv")
         if windows is None:
             windows = current
             plan = split_patients(windows, args.expected_patients, dataset=args.dataset)
@@ -669,13 +674,16 @@ def main():
                   "completed_folds": 0,
                   "total_folds": len(args.methods) * N_FOLDS * sum(map(len, STAGES.values()))}
         try:
-            progress(output, status, state="running", step="initialize")
+            # Reject incompatible historical runs before writing their status.
+            status.update(state="running", step="initialize")
             run(args, output, cache, status)
         except KeyboardInterrupt:
-            progress(output, status, state="interrupted")
+            if status["step"] != "initialize":
+                progress(output, status, state="interrupted")
             return 130
         except Exception as error:
-            progress(output, status, state="failed", error=f"{type(error).__name__}: {error}")
+            if status["step"] != "initialize":
+                progress(output, status, state="failed", error=f"{type(error).__name__}: {error}")
             raise
     return 0
 

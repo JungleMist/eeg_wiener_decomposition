@@ -10,11 +10,12 @@ dataset:
   active: "tuep"
 
 channels:
+  passthrough: []
   channel_groups:
-    - [FP1, FP2, F3, F4, F7, F8, FZ]
-    - [F3, T3, T5, C3, CZ]
+    - [FP1, FP2, F3, F4, F7, F8, Fz]
+    - [F3, T3, T5, C3, Cz]
     - [F4, T4, T6, C4]
-    - [P3, P4, PZ, O1, O2]
+    - [P3, P4, Pz, O1, O2]
 
 wiener:
   mode: phasegated

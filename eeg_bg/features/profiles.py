@@ -35,7 +35,7 @@ class FeatureProfile:
     def __post_init__(self):
         # Pre-compute a position- and parameter-sensitive schema hash.
         if not self.hash:
-            raw = f"{self.names}"
+            raw = f"flat-pair-mask-v1|{self.names}"
             self.hash = hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 

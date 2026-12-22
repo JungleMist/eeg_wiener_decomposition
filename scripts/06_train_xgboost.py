@@ -83,6 +83,13 @@ from eeg_bg.ml.shap_analysis import (
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
+def _feature_schema_hash(profile, sfreq, nperseg, freq_band, connectivity_nperseg, dataset_name):
+    return hashlib.sha256(
+        f"{profile.hash}|{sfreq}|{nperseg}|{freq_band}|"
+        f"{connectivity_nperseg}|{dataset_name}".encode()
+    ).hexdigest()[:16]
+
+
 def _load_or_extract_features(
     cache_root: Path,
     feature_cache_dir: Path,
@@ -108,16 +115,14 @@ def _load_or_extract_features(
     else:
         feat_file = feature_cache_dir / feature_set / f"{condition}_{split}.npz"
 
-    # Schema hash covers feature names, sfreq, nperseg, freq_band.
-    schema_hash = hashlib.sha256(
-        f"{profile.names}|{sfreq}|{nperseg}|{freq_band}|"
-        f"{connectivity_nperseg}|{dataset_name}".encode()
-    ).hexdigest()[:16]
+    schema_hash = _feature_schema_hash(
+        profile, sfreq, nperseg, freq_band, connectivity_nperseg, dataset_name,
+    )
 
     if feat_file.exists() and not force:
         data = np.load(feat_file, allow_pickle=True)
         saved_hash = str(data.get("schema_hash", ""))
-        if saved_hash and saved_hash != schema_hash:
+        if saved_hash != schema_hash:
             raise ValueError(
                 f"Feature cache schema hash mismatch ({saved_hash} vs "
                 f"{schema_hash}) for {feature_set}/{condition}_{split}. "
