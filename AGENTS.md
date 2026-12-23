@@ -3,6 +3,15 @@
 This file provides guidance to ZCode / Claude Code agents working with this repository.
 Last updated: 2026-12-13.
 
+## Experiment channel checks
+
+Follow [check-ecmad-channels](.agents/skills/check-ecmad-channels/SKILL.md) for all model training and non-training EEG experiments. Both triggers apply independently.
+
+- When writing or modifying experiment code or configuration, review all three checks even if no run is requested.
+- Before starting, rerunning or resuming an experiment, verify the actual inputs even if the code is unchanged. Check newly generated branches before downstream use.
+
+When both apply, perform and report both checks separately.
+
 ## Project identity and research scope
 
 - The local repository and GitHub repository are both named **`eeg_wiener_decomposition`**. The `origin` remote is `git@github.com:JungleMist/eeg_wiener_decomposition.git`.
