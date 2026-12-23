@@ -7,7 +7,7 @@
 # --force (or deleting the corresponding cache subdirectory manually).
 #
 #   [01]  scripts/01_extract_epochs.py --force   → cache/epochs/
-#   [02]  scripts/02_run_wiener.py     --force   → cache/wiener_frequency/
+#   [02]  scripts/02_run_wiener.py --mode phasegated --force → cache/wiener_phasegated/
 #   [03]  scripts/03_run_ica.py        --force   → cache/ica/
 #   [06]  scripts/06_train_xgboost.py  --force   → results/xgboost/
 #
@@ -19,8 +19,8 @@
 # Paths  (no cache impact — paths locate data, they do not affect processing)
 # -----------------------------------------------------------------------------
 paths:
-  data_root: "/root/autodl-tmp/EEGdata/TUEP/v3.1.0"  # absolute path to TUEP dataset root
-  cache_dir: "/root/autodl-tmp/cache"    # absolute path (large data disk on this
+  data_root: "/home/sujunhang/Data/tuep/v3.1.0"  # absolute path to TUEP dataset root
+  cache_dir: "cache"    # absolute path (large data disk on this
                                         #   server); load_config() only rewrites
                                         #   relative paths, so this passes through
                                         #   unchanged
@@ -151,48 +151,16 @@ preprocessing:
 # CONSTRAINT: every channel in channel_groups and passthrough must appear in
 #   standard_19.  Together, channel_groups ∪ passthrough must cover all 19
 #   channels with no duplicates across the two sets.
-#   Current coverage check:
-#     groups:      FP1 FP2 F7 T3 T5 O1 O2 F8 T4 T6    (10 channels)
-#     passthrough: F3 F4 C3 C4 P3 P4 Fz Cz Pz           ( 9 channels)
-#     total: 19 ✓
-#
-# channel_groups: defines G1–G6 movement-artifact conduction pathways for the
-#   Wiener filter.  Groups with >2 channels model 3-electrode chains; the
-#   middle electrode(s) are filtered using both neighbours as reference.
-#   Changing groups [Tier 2 — re-run 02+].
-#
-# passthrough: channels that bypass all Wiener filtering unchanged.
-#   These are central/parietal electrodes where muscle-artifact conduction
-#   is not modelled.  Changing passthrough [Tier 2 — re-run 02+].
+# TUEP/TUAB ECMAD classifier layout (MDD_CHANNELS and MDD_GROUPS).
+# Rebuild epochs and downstream caches after changing channel order.
 channels:
-  standard_19:
-    - FP1
-    - FP2
-    - F3
-    - F4
-    - F7
-    - F8
-    - C3
-    - C4
-    - T3
-    - T4
-    - T5
-    - T6
-    - P3
-    - P4
-    - O1
-    - O2
-    - Fz
-    - Cz
-    - Pz
-  channel_groups:                       # G1–G6 movement-artifact conduction paths
-    - [FP1, FP2]                        # G1 – symmetric facial (frontalis)
-    - [F7, T3]                          # G2 – left SCM
-    - [T3, T5, O1]                      # G3 – left posterior neck (3-ch chain)
-    - [O1, O2]                          # G4 – bilateral occipitalis
-    - [F8, T4]                          # G5 – right SCM
-    - [T4, T6, O2]                      # G6 – right posterior neck (3-ch chain)
-  passthrough: [F3, F4, C3, C4, P3, P4, Fz, Cz, Pz]  # never Wiener-filtered
+  standard_19: [FP1, FP2, F7, F3, Fz, F4, F8, T3, C3, Cz, C4, T4, T5, P3, Pz, P4, T6, O1, O2]
+  channel_groups:
+    - [FP1, FP2, F7, F3, Fz, F4, F8]
+    - [F3, T3, C3, Cz, T5, P3]
+    - [F4, T4, C4, T6, P4]
+    - [P3, P4, Pz, O1, O2]
+  passthrough: []
 
 # -----------------------------------------------------------------------------
 # Wiener decomposition  [Tier 2 — re-run 02+]
@@ -201,12 +169,12 @@ channels:
 #   nperseg is the Welch window (samples) for PSD/CSD estimation inside the
 #   Wiener filter (estimate_cross_psd in decomposition/wiener.py).
 #   Spectral resolution of the estimated filter = target_sfreq / nperseg Hz.
-#   Current: 125 / 500 = 0.25 Hz per bin.
+#   Current: 125 / 375 ≈ 0.333 Hz per bin.
 #   Hard upper limit: epoch_samples = target_sfreq × epoch_length_sec = 2500.
 #   At nperseg == epoch_samples (single window), estimates are noisier; at
 #   nperseg < epoch_samples multiple segments are averaged for stability.
 #   Recommended range: target_sfreq × 1…4 (1–4 s window); current choice:
-#   target_sfreq × 4 = 500 at 125 Hz (4 s window).
+#   target_sfreq × 3 = 375 at 125 Hz (3 s window).
 #   When nperseg < epoch_samples, wiener.py interpolates filter coefficients
 #   to the full rfft grid, so specific + coherent == raw is always guaranteed.
 #
@@ -214,7 +182,7 @@ channels:
 #   Sets the coherence estimation window in run_v1():
 #     nperseg_coh = int(target_sfreq / freq_resolution_hz)
 #                 = int(125 / 0.5) = 250 → 10 non-overlapping windows per epoch
-#   This is distinct from wiener.nperseg (currently 500) — V1's own window is
+#   This is distinct from wiener.nperseg (currently 375) — V1's own window is
 #   independently derived from freq_resolution_hz, not from
 #   target_sfreq × epoch_length_sec.
 #   The separation exists because coherence estimation requires multiple windows
@@ -227,7 +195,7 @@ channels:
 #   freq_band must be ⊆ bandpass; extending freq_band outside the passband
 #   will include frequency bins that were filtered out in preprocessing.
 wiener:
-  mode: "frequency"           # categorical: "frequency" (per-frequency Wiener
+  mode: "phasegated"           # categorical: "frequency" (per-frequency Wiener
                               #   filter, script 02) | "phasegated"
                               #   (complex Wiener with zero-referenced phase
                               #   gate) | "scalar" (fixed-scalar ablation) |
@@ -237,10 +205,8 @@ wiener:
                               #   own --mode CLI flag. Script 17 uses this key
                               #   as its default when --mode is omitted, and
                               #   script 07 archives it into experiment metadata.
-  nperseg: 500                # Welch window for filter estimation (samples).
-                              #   PAIRED: ≤ target_sfreq × epoch_length_sec
-                              #   Formula: target_sfreq × window_sec
-                              #            = 125 × 4 = 500  (4 s window)
+  nperseg: 375                # 3 s at 125 Hz. Explicit samples take precedence.
+  nperseg_sec: 3.0
   freq_resolution_hz: 0.5     # Hz; controls V1 coherence window independently
                               #   of nperseg.  Constraint: must be >
                               #   target_sfreq / epoch_samples = 0.05 Hz.
@@ -249,7 +215,7 @@ wiener:
                               #   value are skipped. This is a Tier 2 setting:
                               #   changing it requires rebuilding Wiener cache
                               #   and downstream features/models.
-  coherent_gate_enabled: true # group/window power gate for coherent candidates.
+  coherent_gate_enabled: false # group/window power gate for coherent candidates.
   coherent_gate_threshold_uv: 100.0  # strict threshold on the maximum
                                      #   single-bin RMS amplitude across all
                                      #   group channels in the effective score
@@ -266,17 +232,14 @@ wiener:
                                     #   near-singular cross-PSD matrices in
                                     #   3-electrode chains.  Set null to
                                     #   disable (no candidate is skipped).
-  phase_gate_threshold_rad: 0.050    # radians; zero-referenced hard gate for
+  phase_gate_threshold_rad: 0.01    # radians; zero-referenced hard gate for
                                     #   phasegated and zerophase modes. 0 keeps
                                     #   only strictly in-phase coherence; pi
                                     #   admits all phases. Phase pi is treated
                                     #   as the maximum phase difference.
   freq_band: [0.5, 40.0]      # [low_hz, high_hz]; coherence gate and V1/V2/V3
                               #   verification band.  PAIRED: must be ⊆ bandpass.
-  protected_band_hz: [5.0, 20.0]  # closed [low_hz, high_hz] interval excluded
-                                   #   from coherence admission/fusion scoring
-                                   #   and forced to zero in the reconstructed
-                                   #   coherent component. Set null to disable.
+  protected_band_hz: null     # Score and reconstruct across the full band.
 
 # -----------------------------------------------------------------------------
 # ICA  [Tier 3 — re-run 03+]
