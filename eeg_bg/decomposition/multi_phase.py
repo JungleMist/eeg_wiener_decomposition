@@ -17,7 +17,7 @@ from .phase_gate import phase_gate_weights
 from .wiener import (
     WienerSolveError,
     _max_target_ref_coherence,
-    _resolve_channel_index,
+    resolve_channel_groups,
     apply_wiener_filter,
     build_frequency_masks,
     estimate_cross_psd,
@@ -100,6 +100,7 @@ def decompose_multi(epoch: np.ndarray, ch_names: list[str], cfg: dict,
     as ``(specific, coherent)``; only the phase-independent work (cross-PSD,
     coherence scores and Wiener solves) is shared between gates.
     """
+    groups = resolve_channel_groups(ch_names, cfg["channels"]["channel_groups"])
     if cfg["wiener"].get("coherent_gate_enabled", True):
         raise ValueError("decompose_multi requires coherent_gate_enabled=False")
     if cfg["wiener"].get("overlap_policy", "coherence_weighted") != "coherence_weighted":
@@ -114,11 +115,7 @@ def decompose_multi(epoch: np.ndarray, ch_names: list[str], cfg: dict,
     _, freq_mask = build_frequency_masks(freqs, cfg["wiener"]["freq_band"],
                                          protected_band_hz)
     accepted: dict[str, list] = {label: [] for label in gates}
-    for group in cfg["channels"]["channel_groups"]:
-        try:
-            indices = [_resolve_channel_index(ch_names, ch) for ch in group]
-        except ValueError:
-            continue
+    for group, indices in groups:
         if len(indices) < 2:
             continue
         group_data = epoch[indices]

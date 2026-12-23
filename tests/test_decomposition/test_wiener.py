@@ -4,7 +4,6 @@ from scipy.signal import coherence as scipy_coherence
 from eeg_bg.decomposition.wiener import (
     CANDIDATE_BELOW_COHERENCE,
     CANDIDATE_COHERENT_GATE_CLOSED,
-    CANDIDATE_MISSING_CHANNEL,
     CANDIDATE_PROCESSED,
     CANDIDATE_SOLVE_FAILED,
     WienerResult,
@@ -364,20 +363,24 @@ def test_closed_overlap_group_does_not_block_open_group_candidate():
     assert np.std(result.coherent[1]) > 0.99 * np.std(epoch[1])
 
 
-def test_missing_group_has_closed_nan_gate_diagnostics():
-    cfg = _fusion_cfg([["A", "B"]])
-    cfg["wiener"]["coherent_gate_enabled"] = True
+@pytest.mark.parametrize("multi", [False, True])
+@pytest.mark.parametrize("names, target, reason", [
+    (["A", "B"], "X", "not found"),
+    (["A", "Fp1", "FP1"], "fp1", "Ambiguous"),
+])
+def test_unresolved_channel_aborts_decomposition(multi, names, target, reason):
+    from eeg_bg.decomposition.multi_phase import decompose_multi
 
-    result = decompose_epoch(
-        np.ones((1, 1000)), ["A"], cfg
-    )
-
-    np.testing.assert_array_equal(result.group_coherent_gate_open, [False])
-    assert np.isnan(result.group_max_bin_rms_uv[0])
-    np.testing.assert_array_equal(
-        result.candidate_status,
-        np.full(2, CANDIDATE_MISSING_CHANNEL, dtype=np.uint8),
-    )
+    cfg = _fusion_cfg([names[:2], ["A", target]])
+    epoch = np.ones((len(names), 1000))
+    with pytest.raises(ValueError, match="ECMAD channel group 2") as error:
+        if multi:
+            decompose_multi(epoch, names, cfg, {"raw_gate": None})
+        else:
+            decompose_epoch(epoch, names, cfg)
+    assert target in str(error.value)
+    assert reason in str(error.value)
+    assert ", ".join(names) in str(error.value)
 
 
 def test_unstable_filter_skips_only_that_target_candidate():

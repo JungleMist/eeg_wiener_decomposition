@@ -203,3 +203,16 @@ def test_legacy_wiener_schema_requires_force(tmp_path):
                 False,
             )
         )
+
+
+def test_unknown_channel_aborts_before_workers(tmp_path, monkeypatch):
+    script = _load_script02()
+    cfg = _cfg()
+    cfg["paths"] = {"cache_dir": str(tmp_path)}
+    monkeypatch.setattr(script, "load_config", lambda _: cfg)
+    (tmp_path / "epochs").mkdir()
+    np.savez(tmp_path / "epochs" / "bad.npz", ch_names=["FP1"])
+    monkeypatch.setattr(script, "ProcessPoolExecutor",
+                        lambda **kwargs: pytest.fail("workers started"))
+    with pytest.raises(ValueError, match="bad.npz.*FP2.*not found"):
+        script.main("unused")

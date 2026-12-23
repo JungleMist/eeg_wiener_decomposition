@@ -261,6 +261,21 @@ def _resolve_channel_index(ch_names: list[str], target: str) -> int:
     raise ValueError(f"Channel {target!r} not found in recording")
 
 
+def resolve_channel_groups(ch_names, groups):
+    """Resolve every ECMAD group before processing any of them."""
+    resolved = []
+    for number, group in enumerate(groups, start=1):
+        try:
+            indices = [_resolve_channel_index(ch_names, ch) for ch in group]
+        except ValueError as exc:
+            raise ValueError(
+                f"ECMAD channel group {number} [{', '.join(group)}]: {exc}. "
+                f"Available channels: {', '.join(ch_names)}"
+            ) from exc
+        resolved.append((group, indices))
+    return resolved
+
+
 def protected_band_from_config(
     cfg: dict,
 ) -> tuple[float, float] | None:
@@ -428,7 +443,7 @@ def decompose_epoch_with_fusion(
     coh_threshold = cfg["wiener"]["coherence_threshold"]
     mag_threshold = filter_magnitude_threshold_from_config(cfg)
     overlap_policy = cfg["wiener"].get("overlap_policy", "coherence_weighted")
-    channel_groups = cfg["channels"]["channel_groups"]
+    channel_groups = resolve_channel_groups(ch_names, cfg["channels"]["channel_groups"])
     freq_band = cfg["wiener"]["freq_band"]
     protected_band_hz = protected_band_from_config(cfg)
     coherent_gate_enabled, coherent_gate_threshold_uv = (
@@ -474,24 +489,9 @@ def decompose_epoch_with_fusion(
                 protected_band_hz=protected_band_hz,
             )
 
-    for pair in channel_groups:
+    for pair, indices in channel_groups:
         pair_key = "-".join(pair)
         _group_gate_keys.append(pair_key)
-        try:
-            indices = [_resolve_channel_index(ch_names, ch) for ch in pair]
-        except ValueError:
-            _group_coherent_gate_open.append(False)
-            _group_max_bin_rms_uv.append(float("nan"))
-            # Record all targets as missing_channel, then skip the group.
-            for ch in pair:
-                _candidate_keys.append(f"{pair_key}::{ch}")
-                _candidate_status.append(CANDIDATE_MISSING_CHANNEL)
-                _candidate_coherence.append(0.0)
-                _candidate_max_abs_h.append(0.0)
-                _candidate_phase_pass.append(0.0)
-            skipped.append(pair_key)
-            continue
-
         if len(indices) < 2:
             _group_coherent_gate_open.append(False)
             _group_max_bin_rms_uv.append(float("nan"))

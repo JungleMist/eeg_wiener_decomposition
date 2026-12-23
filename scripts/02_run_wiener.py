@@ -8,6 +8,7 @@ import numpy as np
 from tqdm import tqdm
 
 from eeg_bg.config.settings import load_config
+from eeg_bg.decomposition.wiener import resolve_channel_groups
 from eeg_bg.io.cache import copy_cache_metadata, make_wiener_cache_fingerprint
 
 
@@ -132,6 +133,19 @@ def main(config_path: str, mode: str = "frequency", force: bool = False,
     out_root.mkdir(parents=True, exist_ok=True)
 
     npz_paths = sorted(epoch_root.rglob("*.npz"))
+    # Validate even cached recordings before submitting any worker jobs.
+    for path in npz_paths:
+        try:
+            with np.load(path, allow_pickle=True) as data:
+                names = list(data["ch_names"])
+        except Exception:
+            # Leave corrupt-cache handling to the worker.
+            continue
+        try:
+            resolve_channel_groups(names, cfg["channels"]["channel_groups"])
+        except ValueError as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+
     args_list = [
         (str(p), cfg, str(epoch_root), str(out_root), mode, force)
         for p in npz_paths
