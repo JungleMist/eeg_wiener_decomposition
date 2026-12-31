@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8">
+<title>MDD_EC 与 MDD_EO 的记录末端异常及其对 ECMAD 评估的影响</title>
+<style>
+@page{size:A4;margin:0}
+*{box-sizing:border-box}
+:root{--ink:#152f42;--text:#243f51;--muted:#4c6473;--teal:#006d67;--mark:#b2441d;--line:#d6e1e6}
+body{margin:0;color:var(--text);font:14px/1.7 "Helvetica Neue","PingFang SC","Microsoft YaHei",sans-serif;background:#e2e9ed;font-variant-numeric:tabular-nums;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+section{width:210mm;height:296.7mm;padding:11mm 14mm 9mm;margin:4mm auto;display:flex;flex-direction:column;background:white;break-after:page}
+section:last-child{break-after:auto}
+header,footer{display:flex;align-items:center;justify-content:space-between;gap:16px;font-size:11.5px;letter-spacing:.5px;color:var(--muted);flex-shrink:0}
+header{border-bottom:1.3px solid var(--ink);padding-bottom:10px}
+header b{font-size:14px;font-weight:700;color:var(--ink);letter-spacing:1.7px}
+header i{display:inline-block;background:var(--teal);width:10px;height:10px;margin-right:9px}
+footer{border-top:1px solid var(--line);padding-top:10px;font-size:11.5px;letter-spacing:0}
+footer strong{font-weight:700;letter-spacing:1px;color:var(--teal)}
+article{display:flex;flex:1;justify-content:space-between;align-items:stretch;flex-direction:column;gap:13px;padding:21px 0 20px}
+article>*{flex-shrink:0}
+p,figure,h1,h2,h3{margin:0}
+h1{font-size:28px;font-weight:670;color:var(--ink);line-height:1.38;letter-spacing:-.4px;text-wrap:balance}
+h2{font-size:17px;letter-spacing:.1px;color:var(--teal);line-height:1.5;margin-bottom:5px}
+h3{font-size:15px;line-height:1.55;margin:0 0 6px;color:var(--ink)}
+h1+p{font-size:15px;line-height:1.7;margin-top:10px}
+strong{font-weight:650;color:var(--ink)}
+b.highlight{color:var(--mark);font-weight:680}
+figure{display:block;padding-block:2px}
+figure img{display:block;width:107%;margin-left:-3.5%}
+figure.compact img{width:98%;margin:auto}
+figure.slim img{width:95%;margin:auto}
+aside{padding:11px 16px;background:#edf6f4;border-left:3px solid var(--teal);font-size:14px;line-height:1.65}
+aside.warn{background:#fbf3ef;border-color:#b2441d}
+dl{margin:0;display:grid;grid-template-columns:1fr 1fr 1fr;border-block:1px solid var(--line);padding:10px 0 12px}
+dl div{padding-left:18px;border-left:1px solid var(--line)}
+dl div:first-child{padding-left:0;border:0}
+dt{font-size:12.5px;color:var(--muted)}
+dd{font-weight:600;font-size:27px;line-height:1.35;color:var(--ink);margin:2px 0 0}
+dd small{font-size:16px;letter-spacing:.1px;font-weight:450}
+table{width:100%;border-collapse:collapse;line-height:1.45;font-size:13px;text-align:right}
+th,td{border-bottom:1px solid var(--line);padding:7px 10px;white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+th{font-weight:600;color:white;background:#244357}
+tr:last-child td{border-color:#bac9d2}
+tr:nth-child(even) td{background:#f3f7f8}
+.note{font-size:12px;line-height:1.6;color:var(--muted)}
+.note a{color:#13635f;text-decoration:underline;text-underline-offset:2px}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:26px}
+.cols p{font-size:13.8px}
+.actions{margin:0;padding:0 0 0 1.45em}
+.actions li{padding-left:5px;margin-top:5px}
+.actions li::marker{color:var(--teal);font-weight:650}
+@media print{body{background:white}section{margin:0}}
+</style>
+<body>
+{{pages}}
+</body></html>

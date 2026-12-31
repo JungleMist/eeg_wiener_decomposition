@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; img-src 'self' data:; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<title>ECMAD · 末段波形核查</title>
+<link rel="stylesheet" href="./screen.css">
+<script src="./catalog.js" defer></script>
+<script src="./event_index.js" defer></script>
+<script src="./markers.js" defer></script>
+<script src="./viewer.js" defer></script>
+</head>
+<body>
+<header>
+<div class="brand"><svg width="44" height="33" viewBox="0 0 44 33" aria-hidden="true"><path d="M0 18H9L13 10L18 28L23 3L28 23L32 14L35 18H44" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linejoin="round"/></svg><strong>ECMAD</strong><h1>末段波形核查</h1></div>
+<div class="private">本地私有数据 <span>·</span> 250 Hz <span>·</span> 22 导</div>
+</header>
+<main>
+<aside aria-labelledby="cases">
+<div class="row"><h2 id="cases">记录检索</h2><output id="count" aria-live="polite"></output></div>
+<label class="sr" for="search">检索受试者、访次、文件名，或用井号加事件表行号</label>
+<input id="search" type="search" placeholder="编号、访次或行号如 #405" autocomplete="off">
+<div class="two">
+<label>状态<select id="condition"><option value="">全部状态</option><option value="ec">EC 闭眼</option><option value="eo">EO 睁眼</option></select></label>
+<label>分组<select id="class"><option value="">全部分组</option><option value="0">对照</option><option value="1">MDD</option></select></label>
+</div>
+<label>筛选记录<select id="criterion"><option value="all">全部记录</option><option value="strong">阶跃模板高度匹配</option><option value="weak">未达匹配标准</option><option value="early">前 100 秒超 1 mV</option><option value="resid">末窗残差超 200 µV</option><option value="pos">实验末窗超 200 µV</option><option value="neg">实验末窗未超 200 µV</option><option value="120">时长 120 秒</option><option value="121">时长 121 秒</option></select></label>
+<div class="row small"><label for="sort">排序</label><select id="sort"><option value="id">按编号</option><option value="peak">按末窗峰值降序</option><option value="time">按跳变时间升序</option></select></div>
+<div class="row pages"><button id="prev" type="button" aria-label="上一页">上一页</button><span id="page"></span><button id="next" type="button" aria-label="下一页">下一页</button></div>
+<div id="records" role="group" aria-label="选择一条记录"></div>
+<button id="reset" type="button">清除筛选</button>
+<nav><a href="./events.csv" download>事件表 ↓</a><a href="./channels.csv" download>逐导联 ↓</a><a href="./excursions.csv" download>超限段 ↓</a><a href="./recordings.csv" download>记录表 ↓</a></nav>
+</aside>
+<section id="detail" aria-label="单条记录">
+<div id="heading" class="row">
+<div><div class="caption" id="context"></div><h2 id="label">正在加载数据</h2></div>
+<button type="button" id="pair">切换配对状态</button>
+</div>
+<div id="feedback" role="status" aria-live="polite">正在读取本地信号文件</div>
+<div id="workspace" hidden>
+<div class="facts">
+<div><span>实验末窗首次超阈</span><strong id="onset"></strong></div>
+<div><span>实验末窗绝对峰值</span><strong id="peak"></strong></div>
+<div><span>观测最大斜率时点</span><strong id="jump"></strong></div>
+<div><span>拟合阶跃时点</span><strong id="step"></strong></div>
+</div>
+<div class="headLine">
+<h3>全导联振幅</h3>
+<div class="ramp" aria-label="绝对值色标，单位微伏"><span><i></i>0</span><span><i></i>50</span><span><i></i>200</span><span><i></i>1,000</span><span><i></i>5,000+ µV</span></div>
+</div>
+<div id="bandbox" class="plot"><canvas id="heat" role="img" aria-label="从第112秒至文件结束的全导联绝对幅值，点击可定位时间和导联"></canvas></div>
+<div class="legend"><span><b class="limit"></b>120 秒截点</span><span><b class="event"></b>最大斜率</span><span><b class="cursor"></b>当前采样点</span><span id="infile"></span></div>
+<div class="headLine tools">
+<label>查看导联<select id="lead"></select></label>
+<label>时间范围<select id="zoom"><option value="all">112 秒至文件末尾</option><option value="crop">实验末 4 秒</option><option value="eof">文件末 4 秒</option><option value="tight">游标附近 0.4 秒</option></select></label>
+<label>叠加显示<select id="overlay"><option value="fit">阶跃响应</option><option value="raw">仅源 EDF</option><option value="res">仅拟合残差</option></select></label>
+</div>
+<div class="headLine"><h3 id="traceTitle">单导联</h3><output id="reading"></output></div>
+<div id="tracebox" class="plot"><canvas id="wave" role="img" aria-label="当前导联波形与拟合结果，点击追踪幅度"></canvas></div>
+<label class="sr" for="sample">选择采样点，方向键可逐点移动</label>
+<input type="range" id="sample" min="0" max="1999" step="1">
+<div class="row jumpers">
+<button id="atFirst" type="button">本导首次超阈</button><button id="atPeak" type="button">本导实验峰</button>
+<button id="atEof" type="button">本导文件末峰</button><button id="atJump" type="button">全导最大斜率</button>
+<button id="atResidual" type="button">全导末窗残差峰</button>
+</div>
+<p id="evidence"></p>
+<details>
+<summary>22 导定位明细与判读口径</summary>
+<p>所有时间从文件第一个采样点算起。实验末窗为 [116,120) 秒，文件末窗为 EOF 前 4 秒。首次超阈指绝对幅值严格大于 200 µV。最大斜率取相邻采样差的 22 导合成幅度，报告右侧采样时刻。阶跃时间为滤波模型估计，不能视为采集日志。</p>
+<p>热图每一列取对应采样区间的最大绝对值。波形以有符号 µV 显示，可点击波形或用滑块方向键逐点查看。实线为源 EDF，虚线为拟合响应。模板仅覆盖文件最后 8 秒，范围外不做扣除。拟合残差仅供敏感性核查。</p>
+<div class="tablebox" tabindex="0"><table><thead><tr><th>导联</th><th>首次超阈 s</th><th>实验峰 s</th><th>峰值 µV</th><th>文件末峰 s</th><th>峰值 µV</th></tr></thead><tbody id="body"></tbody></table></div>
+</details>
+</div>
+</section>
+</main>
+<noscript>请启用浏览器 JavaScript 以查看离线波形。也可直接打开同目录的 recordings.csv 和 channels.csv。</noscript>
+</body></html>
